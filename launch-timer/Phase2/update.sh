@@ -46,6 +46,12 @@ fi
 WD_INSTALLER="$REPO_DIR/launch-timer/Phase2/install_wifi_watchdog.sh"
 [ -f "$WD_INSTALLER" ] && bash "$WD_INSTALLER" 2>&1 | sed "s/^/$LOG_PREFIX /"
 
+# ── Field logger ───────────────────────────────────────────────────────────────
+# WiFi outage / router / power history in /home/pi/rtmon that survives restarts
+# (see monitor.sh). Installed the same way as the watchdog, for the same reason.
+MON_INSTALLER="$REPO_DIR/launch-timer/Phase2/install_monitor.sh"
+[ -f "$MON_INSTALLER" ] && bash "$MON_INSTALLER" 2>&1 | sed "s/^/$LOG_PREFIX /"
+
 # ── Sanity checks ──────────────────────────────────────────────────────────────
 
 if [ ! -d "$REPO_DIR/.git" ]; then

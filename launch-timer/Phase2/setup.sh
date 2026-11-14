@@ -80,6 +80,7 @@ grep -q '^dtparam=watchdog=on' /boot/firmware/config.txt \
 #    watchdog that reconnects when NetworkManager has given up on every network.
 sudo raspi-config nonint do_wifi_country "$WIFI_COUNTRY"
 bash "$PHASE2/install_wifi_watchdog.sh"
+bash "$PHASE2/install_monitor.sh"    # field logger: WiFi outage / router / power history in ~/rtmon
 
 # 9. FEWER SD WRITES (top cause of corruption): no swap; logs + tmp in RAM
 sudo systemctl disable --now dphys-swapfile 2>/dev/null || true
