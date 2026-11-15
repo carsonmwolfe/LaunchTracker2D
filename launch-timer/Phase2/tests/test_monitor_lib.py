@@ -109,6 +109,29 @@ class Outages(unittest.TestCase):
         done, o = ml.track_outages(state, connected('10:09:02.000000'), wd)
         self.assertIn('watchdog: reconnect x3 | back: the watchdog reconnected it', done[0])
 
+    def test_watchdog_line_after_power_cut_damage_is_read(self):
+        # Real case: the log ended in zero bytes after a power cut; the next line was
+        # written straight after them, and the log had been read before it was
+        state = {'connected': True, 'last': {'bssid': AP, 'ssid': 'HomeNet', 'freq': '2437'}}
+        wd = ['[2026-11-05 06:14:05]   failed: Timeout expired', '\x00' * 40]
+        ml.track_outages(state, [j('16:59:59.923699', f'CTRL-EVENT-DISCONNECTED bssid={AP} reason=3 locally_generated=1')], wd)
+        wd[-1] += '[2026-11-14 17:06:30] offline: connecting "HomeNet" (priority 0)'
+        wd.append('[2026-11-14 17:06:35] connected to "HomeNet"')
+        done, _ = ml.track_outages(state, connected('17:06:34.129772'), wd)
+        self.assertIn('| watchdog: reconnect | back: the watchdog reconnected it', done[0])
+
+    def test_firmware_switch_is_listed(self):
+        state = {'connected': True, 'last': {'bssid': AP, 'ssid': 'HomeNet', 'freq': '2437'}}
+        lines = [j('10:00:00.000000', f'CTRL-EVENT-DISCONNECTED bssid={AP} reason=0 locally_generated=1')]
+        lines += connected('11:12:00.000000')
+        wd = ['[2026-11-14 11:10:00] still offline after 70 min: switching the WiFi firmware to minimal (was standard)',
+              '[2026-11-14 11:10:01] resetting the WiFi chip (to load the minimal firmware)',
+              '[2026-11-14 11:11:00] offline: connecting "HomeNet" (priority 0)',
+              '[2026-11-14 11:12:03] connected to "HomeNet"',
+              '[2026-11-14 11:12:03]   connected on the minimal firmware: keeping it']
+        done, _ = ml.track_outages(state, lines, wd)
+        self.assertIn('| watchdog: switched to the minimal firmware; chip reset; reconnect | back: the watchdog reconnected it', done[0])
+
     def test_clock_set_backwards_shows_no_negative_duration(self):
         self.assertEqual(ml._dur(-5), '?')
 

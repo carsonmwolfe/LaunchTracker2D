@@ -39,6 +39,9 @@
 #                                  with a different MAC address (in memory only), then
 #                                  stop all attempts for 15 min and try again; then
 #                                  30 min, then every 60 min
+#   after 1 hour offline           switch the WiFi chip to its other firmware
+#   (network in range, every       (standard <-> minimal) and reset it; the switch
+#   attempt failing)               stays, so whichever connects is kept (<= 1 per 3 hours)
 #   at most every 30 minutes       save the driver's reason for one connect attempt
 #                                  to /home/pi/wifi_diag.log
 # It never touches a working connection and never reboots.
@@ -73,6 +76,13 @@ BREAK_MINS="15 30 60"     # length of each break from trying, in minutes; the la
 # "status 16": 1 = refused (reason = the router's 802.11 code), 2 = no answer,
 # 3 = network not found, 5 = frames not acknowledged.
 FW_DEBUG_LEVEL=0x8400
+# The chip has two firmwares, chosen with update-alternatives: "standard" and
+# "minimal" (leaves out fast roaming and newer WPA3 options). A Pi that sees its
+# network but can't join it for an hour tries the other one, in case the router
+# won't accept something the current one does.
+FW_ALT="${WATCHDOG_FW_ALT:-cyfmac43455-sdio.bin}"
+FW_SWAP_AFTER_SECS=3600   # offline this long, network in range, every attempt failing
+FW_SWAP_MIN_GAP=10800     # seconds between firmware switches
 DIAG_MIN_GAP=1800         # seconds between saved driver logs
 # The Pi 3B+ WiFi driver. brcmfmac_wcc sits on top of brcmfmac, so it must be
 # unloaded first; loading brcmfmac normally brings brcmfmac_wcc back by itself.
@@ -106,7 +116,7 @@ run_limited() {
 unescape() { sed -e 's/\\:/:/g' -e 's/\\\\/\\/g'; }
 
 # ── State (key=value lines; parsed, never sourced, so a corrupt file can't run code)
-STATE_KEYS="offline_runs failed_kicks connecting_runs unavailable_runs offline_since last_radio_cycle last_chip_reset break_until breaks last_diag fw_debug_on"
+STATE_KEYS="offline_runs failed_kicks connecting_runs unavailable_runs offline_since last_radio_cycle last_chip_reset break_until breaks last_diag fw_debug_on last_fw_swap"
 for k in $STATE_KEYS; do eval "$k=0"; done
 load_state() {
     [ -f "$STATE_FILE" ] || return
@@ -355,6 +365,41 @@ chip_reset() {
     systemctl restart NetworkManager
 }
 
+# The chip's other firmware, for a Pi that has seen its network but failed every
+# attempt to join it for an hour (a router that's off isn't a reason to switch).
+# update-alternatives keeps the choice, so the firmware that connects stays.
+try_firmware() {
+    local alts cur other label i=0
+    [ "$kick_tried" -gt 0 ] || return 1
+    [ $(( now - offline_since )) -ge "$FW_SWAP_AFTER_SECS" ] || return 1
+    due "$last_fw_swap" "$FW_SWAP_MIN_GAP" || return 1
+    alts=$(run_limited 10 update-alternatives --query "$FW_ALT" 2>/dev/null)
+    cur=$(printf '%s\n' "$alts" | sed -n 's/^Value: //p')
+    other=$(printf '%s\n' "$alts" | sed -n 's/^Alternative: //p' | grep -vxF -- "$cur" | head -n 1)
+    [ -n "$cur" ] && [ -n "$other" ] || return 1
+    label=$(fw_label "$other")
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "would switch the WiFi firmware to $label"
+        return 1
+    fi
+    log "still offline after $(( (now - offline_since) / 60 )) min: switching the WiFi firmware to $label (was $(fw_label "$cur"))"
+    last_fw_swap=$(date +%s)
+    save_state   # before the long part, so a run cut short still counts toward the limit
+    if ! run_limited 30 update-alternatives --set "$FW_ALT" "$other" >/dev/null 2>&1; then
+        log "  could not switch the firmware"
+        return 1
+    fi
+    chip_reset "to load the $label firmware"
+    # NetworkManager reconnects by itself after the reset when it can
+    while [ "$i" -lt 6 ] && [ "$(iface_state)" != connected ]; do sleep 5; i=$((i + 1)); done
+    if [ "$(iface_state)" = connected ] || kick; then
+        log "  connected on the $label firmware: keeping it"
+        return 0
+    fi
+    return 1
+}
+fw_label() { basename "$1" | sed -E 's/^.*-([a-z]+)\.bin$/\1/'; }
+
 # ── Main ────────────────────────────────────────────────────────────────────────
 if [ "$DRY_RUN" -eq 0 ]; then
     exec 9>"$LOCK_FILE" || exit 0
@@ -375,10 +420,17 @@ if ! run_limited 15 nmcli -t general status >/dev/null 2>&1; then
 fi
 
 # Someone else (the WiFi screen, update.sh) is talking to NetworkManager: stand down.
-if pgrep -x nmcli >/dev/null 2>&1; then
-    [ "$DRY_RUN" -eq 1 ] && log "another nmcli is running — would stand down"
-    exit 0
-fi
+# Quick queries, like the field logger's every 5 min, are over within seconds, so
+# wait those out; a connect from the WiFi screen takes longer than 20 s. (Standing
+# down for the logger's queries skipped whole runs and delayed reconnects by 2 min.)
+waited=0
+while pgrep -x nmcli >/dev/null 2>&1; do
+    if [ "$waited" -ge 20 ]; then
+        [ "$DRY_RUN" -eq 1 ] && log "another nmcli is running — would stand down"
+        exit 0
+    fi
+    sleep 2; waited=$((waited + 2))
+done
 
 state=$(iface_state)
 now=$(date +%s)
@@ -423,7 +475,7 @@ case "$state" in
         elif [ "$break_until" -gt 0 ]; then
             end_break
             log "break over: trying again"
-            if kick || try_variants; then
+            if kick || try_variants || try_firmware; then
                 [ "$DRY_RUN" -eq 0 ] && failed_kicks=0
             elif [ "$kick_tried" -gt 0 ]; then
                 start_break
@@ -434,7 +486,7 @@ case "$state" in
             else
                 failed_kicks=$((failed_kicks + 1))
                 if [ $(( now - offline_since )) -ge "$BREAK_AFTER_SECS" ] && [ "$kick_tried" -gt 0 ]; then
-                    try_variants || start_break
+                    try_variants || try_firmware || start_break
                 elif [ "$failed_kicks" -ge "$CHIP_RESET_AFTER" ] && due "$last_chip_reset" "$CHIP_RESET_MIN_GAP"; then
                     chip_reset "$failed_kicks reconnect rounds failed"
                     failed_kicks=0

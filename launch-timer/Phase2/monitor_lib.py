@@ -127,6 +127,9 @@ def _watchdog_action(msg):
         return 'WiFi off/on'
     if msg.startswith('resetting the WiFi chip'):
         return 'chip reset'
+    m = re.search(r'switching the WiFi firmware to (\w+)', msg)
+    if m:
+        return f'switched to the {m.group(1)} firmware'
     m = re.search(r'not trying for (\d+) min', msg)
     if m:
         return f'{m.group(1)}-min break'
@@ -217,6 +220,9 @@ def track_outages(state, journal_lines, watchdog_lines, boot_id=None, now=None):
 def _watchdog_new(lines, state):
     """[(time, action)] from the watchdog log lines written since the last run. Found
     by the last line read rather than by time, because the clock can jump back."""
+    # A power cut can leave a run of zero bytes at the end of the log, with the
+    # next line written straight after them
+    lines = [l for l in (x.replace('\x00', '') for x in lines) if l.strip()]
     start = 0
     last = state.get('wd_last')
     if last:

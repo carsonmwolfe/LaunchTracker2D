@@ -76,7 +76,27 @@ echo "systemctl $*" >> "$W/calls"
 EOF
 cat > "$T/bin/pgrep" <<'EOF'
 #!/bin/bash
+# Another nmcli is running: for good (other_nmcli), or for the next N checks (other_nmcli_checks)
+n=$(cat "$W/other_nmcli_checks" 2>/dev/null)
+if [ "${n:-0}" -gt 0 ]; then echo $((n - 1)) > "$W/other_nmcli_checks"; exit 0; fi
 [ -f "$W/other_nmcli" ]
+EOF
+cat > "$T/bin/update-alternatives" <<'EOF'
+#!/bin/bash
+# Fake firmware choice: $W/fw_value is the current one; no file = no such group
+echo "update-alternatives $*" >> "$W/calls"
+FW=/lib/firmware/cypress/cyfmac43455-sdio
+case "$1" in
+  --query) [ -f "$W/fw_value" ] || exit 2
+      printf 'Name: cyfmac43455-sdio.bin\nStatus: auto\nBest: %s\nValue: %s\n\n' "$FW-standard.bin" "$(cat "$W/fw_value")"
+      printf 'Alternative: %s\nPriority: 10\n\nAlternative: %s\nPriority: 50\n' "$FW-minimal.bin" "$FW-standard.bin" ;;
+  --set) [ -f "$W/fw_value" ] || exit 2; echo "$3" > "$W/fw_value"
+      # A router this Pi can only join on the other firmware
+      [ -f "$W/fixed_by_firmware" ] && [ "$3" = "$(cat "$W/fixed_by_firmware")" ] \
+          && for d in "$W"/profiles/*/; do echo 0 > "$W/up_rc_$(basename "$d")"; done
+      exit 0 ;;
+  *) exit 2 ;;
+esac
 EOF
 cat > "$T/bin/rfkill" <<'EOF'
 #!/bin/bash
@@ -140,6 +160,16 @@ offline_20min() {   # state of a unit offline 21+ min, WiFi off/on and chip rese
     printf 'offline_runs=10\nfailed_kicks=2\noffline_since=%s\nlast_radio_cycle=%s\nlast_chip_reset=%s\n' \
         $((n - 1300)) "$n" "$n" > "$WATCHDOG_STATE"
 }
+offline_hour() {    # a unit offline 70 min whose second break just ended
+    local n; n=$(date +%s)
+    printf 'offline_runs=30\nfailed_kicks=2\noffline_since=%s\nlast_radio_cycle=%s\nlast_chip_reset=%s\nbreak_until=%s\nbreaks=2\n' \
+        $((n - 4200)) "$n" "$n" $((n - 1)) > "$WATCHDOG_STATE"
+    echo no > "$W/dev_autoconnect"
+}
+FWDIR=/lib/firmware/cypress/cyfmac43455-sdio
+firmwares() { echo "$FWDIR-standard.bin" > "$W/fw_value"; }   # the chip's two firmwares, standard in use
+fw_now()    { basename "$(cat "$W/fw_value")"; }
+fw_sets()   { count 'update-alternatives --set'; }
 on_break() {        # state of a unit partway through a break
     printf 'break_until=%s\nbreaks=1\noffline_runs=12\noffline_since=%s\n' \
         $(( $(date +%s) + 600 )) $(( $(date +%s) - 1500 )) > "$WATCHDOG_STATE"
@@ -236,6 +266,14 @@ new_world disconnected; field_networks; visible "HomeNet 2.4"; touch "$W/other_n
 run; run; run
 check "no attempts" "$(ups)" ""
 check "counters untouched" "$(st offline_runs)" ""
+
+echo "10b. a quick nmcli query (the field logger's) is waited out, not a reason to skip the run"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; echo 3 > "$W/other_nmcli_checks"
+run
+check "the run counted" "$(st offline_runs)" "1"
+check "waited for it to finish" "$(cat "$W/other_nmcli_checks")" "0"
+echo 3 > "$W/other_nmcli_checks"; up_ok u24; run
+check "and acts on schedule" "$(ups)" "u24"
 
 echo "11. every attempt fails -> WiFi off/on after 3 rounds, chip reset after 6, both rate limited"
 new_world disconnected; field_networks; visible "HomeNet 2.4" "HomeNet Guest"
@@ -474,7 +512,43 @@ run --dry-run
 check "no NetworkManager changes, no attempts" "$(count 'device set')|$(ups)" "0|"
 check "says it's on a break" "$(grep -c 'on a break from trying' "$W/out")" "1"
 
-echo "40. nmcli calls the fake didn't understand (would mean a wrong command)"
+echo "40. offline an hour, network in range, every attempt failing -> other firmware, kept once it connects"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; firmwares; echo "$FWDIR-minimal.bin" > "$W/fixed_by_firmware"; offline_hour
+run
+check "switched to minimal" "$(fw_now)" "cyfmac43455-sdio-minimal.bin"
+check "chip reset to load it" "$(chip_resets)" "1"
+check "connected" "$(cat "$W/state")" "connected"
+check "normal, PMF off, MAC, then after the switch" "$(ups)" "u24 u24 u24 u24"
+check "logged" "$(grep -c 'switching the WiFi firmware to minimal (was standard)' "$WATCHDOG_LOG")/$(grep -c 'connected on the minimal firmware: keeping it' "$WATCHDOG_LOG")" "1/1"
+check "no break" "$(st break_until)" "0"
+run
+check "stays on it" "$(fw_now),$(fw_sets)" "cyfmac43455-sdio-minimal.bin,1"
+
+echo "41. still failing after the switch -> break; switches back no sooner than 3 hours later"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; firmwares; offline_hour
+run
+check "switched, still offline, 60 min break" "$(fw_now),$(cat "$W/state"),$(break_mins)" "cyfmac43455-sdio-minimal.bin,disconnected,60"
+break_ends; run
+check "not again within 3 hours" "$(fw_sets)" "1"
+sed -i.bak "s/^last_fw_swap=.*/last_fw_swap=$(( $(date +%s) - 10900 ))/" "$WATCHDOG_STATE"; break_ends; run
+check "back to standard after 3 hours" "$(fw_now),$(fw_sets)" "cyfmac43455-sdio-standard.bin,2"
+
+echo "42. offline under an hour -> no firmware switch yet"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; firmwares; offline_20min
+run; break_ends; run
+check "no switch" "$(fw_sets)" "0"
+
+echo "43. router off (no saved network in range) for over an hour -> never switches firmware"
+new_world disconnected; field_networks; visible "Neighbor-WiFi"; firmwares; offline_hour
+run; run
+check "no switch" "$(fw_sets)" "0"
+
+echo "44. chip without a firmware choice -> skipped, break as before"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; offline_hour
+run
+check "no switch, 60 min break" "$(fw_sets),$(break_mins)" "0,60"
+
+echo "45. nmcli calls the fake didn't understand (would mean a wrong command)"
 grep -h "UNHANDLED" "$T"/w*/calls 2>/dev/null | sort -u
 check "no unhandled nmcli invocations" "$(cat "$T"/w*/calls | grep -c UNHANDLED)" "0"
 
