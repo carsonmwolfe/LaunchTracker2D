@@ -584,6 +584,13 @@ def _fetch_ll2(url, label):
         print(f'[{_ts()}] Error fetching {label}: {e}')
         return None
 
+def _this_year(launches):
+    """Only the launches dated this year (UTC). After New Year the saved list still
+    holds last year's launches; they mustn't count as this year's, and the new year's
+    shorter list must be able to replace them."""
+    year = str(datetime.now(timezone.utc).year)
+    return [l for l in launches if (l.get('window_start') or l.get('net') or '')[:4] == year]
+
 def _fetch_year_launches():
     """Fetch year launches — relay first, LL2 direct fallback."""
     try:
@@ -622,7 +629,7 @@ def _fetch_year_launches():
           + (' (interrupted)' if interrupted else ''))
     if not all_results:
         return None
-    cached = _data_cache.get('year_launches', [])
+    cached = _this_year(_data_cache.get('year_launches', []))
     if interrupted and len(all_results) < len(cached):
         print(f'[{_ts()}] Keeping cached year launches ({len(cached)}) over partial fetch ({len(all_results)})')
         return None
@@ -668,7 +675,7 @@ def _refresh_all(force_hourly=False):
             time.sleep(5)
             year = _fetch_year_launches()
             if year is not None:
-                cached_year = _data_cache.get('year_launches', [])
+                cached_year = _this_year(_data_cache.get('year_launches', []))
                 if len(year) < len(cached_year):
                     print(f'[{_ts()}] Keeping cached year launches ({len(cached_year)}) over fetch ({len(year)})')
                 else:
@@ -1031,7 +1038,7 @@ def api_data():
     # Re-apply validity filter on cached data so status changes (e.g. "Launch in Flight")
     # are reflected immediately without waiting for the next LL2 fetch
     launches    = [l for l in _data_cache.get('launches', []) if _is_valid(l)]
-    year_raw    = _data_cache.get('year_launches', [])
+    year_raw    = _this_year(_data_cache.get('year_launches', []))
     events      = _data_cache.get('events', [])
     weather     = _get_weather()
     settings    = _load_settings()
@@ -1118,7 +1125,7 @@ def api_test_launch():
     settings = _load_settings()
     return jsonify({
         'launches':      [fake],
-        'year_launches': _data_cache.get('year_launches', []),
+        'year_launches': _this_year(_data_cache.get('year_launches', [])),
         'events':        _data_cache.get('events', []),
         'weather':       weather,
         'settings':      settings,
@@ -1146,7 +1153,7 @@ def api_events():
 
 @app.route('/api/launches/year')
 def api_launches_year():
-    return jsonify(_data_cache.get('year_launches', []))
+    return jsonify(_this_year(_data_cache.get('year_launches', [])))
 
 @app.route('/api/launches/invalidate', methods=['POST'])
 def invalidate_launches():
