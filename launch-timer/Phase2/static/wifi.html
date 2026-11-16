@@ -555,10 +555,21 @@
       document.getElementById('wifi-error-popup').style.display = 'none';
     }
 
+    // Back to the home screen. Inside the app's page frame, ask the app to close the
+    // frame (as settings' BACK does): loading '/' here would start a second copy of
+    // the whole app inside the frame.
+    function goHome() {
+      setConnecting(false);
+      if (window.parent !== window) window.parent.postMessage('spa-back', '*');
+      else window.location = '/';
+    }
+
+    // BACK stays usable: a connect can take 1-2 minutes, and leaving the page doesn't
+    // stop it (the server finishes it either way). Disabled, BACK looked the same but
+    // did nothing.
     function setConnecting(busy) {
       document.getElementById('btn-connect').disabled = busy;
       document.getElementById('btn-scan').disabled = busy;
-      document.getElementById('btn-back').disabled = busy;
     }
 
     function connect() {
@@ -614,12 +625,12 @@
             fetch('/api/health', { cache: 'no-store' })
               .then(() => {
                 setStatus('CONNECTED + INTERNET VERIFIED!', 'success');
-                setTimeout(() => { window.location = '/'; }, 1500);
+                setTimeout(() => { goHome(); }, 1500);
               })
               .catch(() => {
                 // Connected to AP but no internet — could be captive portal
                 setStatus('CONNECTED TO WIFI — NO INTERNET YET (CAPTIVE PORTAL?)', 'warn');
-                setTimeout(() => { window.location = '/'; }, 3000);
+                setTimeout(() => { goHome(); }, 3000);
               });
           }, 3000);
         } else {
@@ -640,7 +651,7 @@
         isConnecting = false;
         // Server disconnected mid-request — usually means connect succeeded
         setStatus('CONNECTED — RETURNING TO HOME...', 'success');
-        setTimeout(() => { window.location = '/'; }, 2500);
+        setTimeout(() => { goHome(); }, 2500);
       });
     }
 
