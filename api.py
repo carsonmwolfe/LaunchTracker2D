@@ -87,13 +87,75 @@ def _fetch_launches():
         print(f"Launch fetch error: {e}")
         return None
 
-def _fetch_year_launches():
-    from datetime import datetime
-    year_str = datetime.now().strftime('%Y-01-01')
-    url = f"{LL2_BASE}/launches/?window_start__gte={year_str}&limit=100&ordering=window_start&format=json"
-    all_results = []
-    pages = 0
-    while url and pages < 5:
+_YEAR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'year_launches_relay.json')
+
+def _when(l):
+    return l.get('window_start') or l.get('net') or ''
+
+def _load_year():
+    """This year's launches as saved by the last run, so a restart starts full."""
+    try:
+        with open(_YEAR_FILE) as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            _cache['year_launches'] = data
+            print(f"Year launches loaded: {len(data)}")
+    except Exception:
+        pass
+
+def _save_year(launches):
+    try:
+        tmp = _YEAR_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(launches, f)
+        os.replace(tmp, _YEAR_FILE)
+    except Exception as e:
+        print(f"Year launches save error: {e}")
+
+_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'relay_cache.json')
+_CACHE_KEYS = ('launches', 'events', 'weather')
+
+def _load_cache():
+    """Launches, events and weather as of the last refresh, so a restart doesn't
+    serve empty lists until LL2 next lets a request through."""
+    try:
+        with open(_CACHE_FILE) as f:
+            data = json.load(f)
+        for k in _CACHE_KEYS:
+            if data.get(k):
+                _cache[k] = data[k]
+        print(f"Cache loaded: {', '.join(f'{k} {len(_cache.get(k) or [])}' for k in _CACHE_KEYS)}")
+    except Exception:
+        pass
+
+def _save_cache():
+    try:
+        tmp = _CACHE_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump({k: _cache.get(k) for k in _CACHE_KEYS}, f)
+        os.replace(tmp, _CACHE_FILE)
+    except Exception as e:
+        print(f"Cache save error: {e}")
+
+def _fetch_year_launches(held):
+    """This year's launches: the ones already held, updated from LL2.
+
+    LL2 allows ~15 requests an hour and the year takes 3-4 pages of 100, so a full
+    re-download was refused after the first page and the leaderboard stuck at 100.
+    Instead fetch from a week before the newest launch already held (so recent
+    results and slipped dates still update), merge by id, and never drop what's
+    held because a page was refused. From empty this fills one page an hour."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    year_start = f'{now.year}-01-01'
+    held = [l for l in held if _when(l) >= year_start]
+    past = [_when(l) for l in held if _when(l) <= now.strftime('%Y-%m-%dT%H:%M:%SZ')]
+    start = year_start
+    if past:
+        start = max(year_start, (datetime.strptime(max(past)[:10], '%Y-%m-%d') - timedelta(days=7)).strftime('%Y-%m-%d'))
+    url = f"{LL2_BASE}/launches/?window_start__gte={start}&limit=100&ordering=window_start&format=json"
+    fetched, pages = [], 0
+    while url and pages < 1:          # one page per run: see the request budget at YEAR_RETRY
         try:
             r = requests.get(url, timeout=15)
             if r.status_code == 429:
@@ -101,7 +163,7 @@ def _fetch_year_launches():
                 break
             r.raise_for_status()
             payload = r.json()
-            all_results.extend(payload.get('results', []))
+            fetched.extend(payload.get('results', []))
             url = payload.get('next')
             pages += 1
             if url:
@@ -109,8 +171,14 @@ def _fetch_year_launches():
         except Exception as e:
             print(f"Year launches error (page {pages+1}): {e}")
             break
-    print(f"Year launches: {len(all_results)} across {pages} page(s)")
-    return all_results if all_results else None
+    if not fetched:
+        return None
+    by_id = {l.get('id'): l for l in held}
+    for l in fetched:
+        by_id[l.get('id')] = l
+    merged = sorted((l for l in by_id.values() if _when(l) >= year_start), key=_when)
+    print(f"Year launches: {len(merged)} held ({len(fetched)} fetched from {start}, {pages} page(s))")
+    return merged
 
 def _fetch_events():
     try:
@@ -182,13 +250,32 @@ def _fetch_weather():
 
 WEATHER_TTL = 900   # 15 min
 YEAR_TTL    = 3600  # 1 hour
-EVENTS_TTL  = 1800  # 30 min
+# LL2 allows 15 requests an hour. Launches every 5 min take 12, so events get one
+# an hour and the year list one page an hour (or 30 min after a refusal): 14.
+EVENTS_TTL  = 3600  # 1 hour
+YEAR_RETRY  = 1800  # after a refused year fetch, try again in 30 min, not every refresh
+
+# Every request calls _refresh(). Without this lock, once the cache went stale each
+# of the 4 threads ran its own full refresh at the same moment, multiplying the LL2
+# calls and earning 429s for all of them.
+_refresh_lock = threading.Lock()
 
 def _refresh():
-    now = time.time()
-    if now - _cache.get('_fetched_at', 0) < CACHE_TTL:
+    if time.time() - _cache.get('_fetched_at', 0) < CACHE_TTL:
         return
+    # Another thread is refreshing: serve what's cached, unless there's nothing yet
+    # (just after a start), then wait for that refresh instead of serving [].
+    got = _refresh_lock.acquire(timeout=45) if not _cache.get('launches') else _refresh_lock.acquire(blocking=False)
+    if not got:
+        return
+    try:
+        if time.time() - _cache.get('_fetched_at', 0) >= CACHE_TTL:   # it may have just finished
+            _do_refresh()
+    finally:
+        _refresh_lock.release()
 
+def _do_refresh():
+    now = time.time()
     launches = _fetch_launches()
 
     wx = None
@@ -196,8 +283,9 @@ def _refresh():
         wx = _fetch_weather()
 
     year = None
-    if now - _cache.get('_year_fetched_at', 0) >= YEAR_TTL:
-        year = _fetch_year_launches()
+    need_year = now - _cache.get('_year_fetched_at', 0) >= YEAR_TTL
+    if need_year:
+        year = _fetch_year_launches(_cache.get('year_launches', []))
 
     events = None
     need_events = now - _cache.get('_events_fetched_at', 0) >= EVENTS_TTL
@@ -216,10 +304,15 @@ def _refresh():
         if year:
             _cache['year_launches'] = year
             _cache['_year_fetched_at'] = now
+        elif need_year:
+            _cache['_year_fetched_at'] = now - YEAR_TTL + YEAR_RETRY
         if need_events and events is not None:
             _cache['events'] = events
             _cache['_events_fetched_at'] = now
         _cache['_fetched_at'] = now
+    if year:
+        _save_year(year)
+    _save_cache()
     print(f"Cache refreshed at {time.strftime('%H:%M:%S')}")
 
 def _bg_refresh():
@@ -401,6 +494,8 @@ def add_cors(r):
     r.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
     return r
 
+_load_year()
+_load_cache()
 threading.Thread(target=_bg_refresh, daemon=True).start()
 
 if __name__ == '__main__':
