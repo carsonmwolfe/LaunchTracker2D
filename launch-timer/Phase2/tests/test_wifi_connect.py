@@ -9,6 +9,7 @@ NetworkManager 1.52 behaviour that broke the screen on a field unit (2026-11-03)
 with "802-11-wireless-security.key-mgmt: property is missing".
 """
 import ast
+import os
 import pathlib
 import types
 import unittest
@@ -18,7 +19,7 @@ PHASE2 = HERE.parent
 
 _src = (PHASE2 / 'server.py').read_text()
 _want = {'_WIFI_BAD_KEY_MARKERS', '_WIFI_NO_CONNECT_MARKERS', '_classify_wifi_failure',
-         '_wifi_log_since', 'wifi_connect'}
+         '_wifi_log_since', '_screen_rate_for', 'wifi_connect'}
 _nodes = [n for n in ast.parse(_src).body
           if (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in _want for t in n.targets))
           or (isinstance(n, ast.FunctionDef) and n.name in _want)]
@@ -43,6 +44,9 @@ class FakeNM:
         self.up_ok = True        # does an activation succeed?
         self.up_err = 'Error: Connection activation failed: (53) The Wi-Fi network could not be found.'
         self._n = 0
+        self.scan = []           # (signal, channel, ssid) in sight
+        self.rate_out = ''       # what display_rate.sh prints
+        self.rate_fails = False  # display_rate.sh can't be run at all
 
     def add(self, uuid, name, ssid, psk='saved-pass', active=False):
         self.profiles[uuid] = {'id': name, 'ssid': ssid, 'psk': psk, 'active': active}
@@ -55,11 +59,17 @@ class FakeNM:
         a = [c for c in cmd if c != 'sudo']
         if a[0] == 'journalctl':
             return _res(out=self.journal)
+        if a[0] == 'bash' and a[1].endswith('display_rate.sh'):
+            if self.rate_fails:
+                raise FileNotFoundError(a[1])
+            return _res(out=self.rate_out)
         assert a[0] == 'nmcli', cmd
         a = a[1:]
         esc = lambda s: s.replace('\\', '\\\\').replace(':', '\\:')
         if a == ['-t', '-f', 'NAME,DEVICE,STATE', 'con', 'show', '--active']:
             return _res(out='\n'.join(f'{esc(p["id"])}:wlan0:activated' for p in self.profiles.values() if p['active']))
+        if a == ['-t', '-f', 'SIGNAL,CHAN,SSID', 'dev', 'wifi', 'list', '--rescan', 'no']:
+            return _res(out='\n'.join(f'{sig}:{ch}:{esc(name)}' for sig, ch, name in self.scan))
         if a == ['-t', '-f', 'UUID', 'con', 'show', '--active']:
             return _res(out='\n'.join(u for u, p in self.profiles.items() if p['active']))
         if a == ['-t', '-f', 'UUID,TYPE', 'con', 'show']:
@@ -104,6 +114,8 @@ def connect(nm, **payload):
         'jsonify': lambda d: d,
         '_wlog': log.append,
         '_data_cache': {},
+        'os': os,
+        'BASE_DIR': '/home/pi/app',
         'subprocess': types.SimpleNamespace(run=nm.run, TimeoutExpired=TimeoutError),
         'time': types.SimpleNamespace(time=lambda: 1_000_000.0, sleep=lambda s: None),
     }
@@ -185,6 +197,54 @@ class WifiConnect(unittest.TestCase):
         self.assertFalse(resp['ok'])
         self.assertNotIn('dispatcher', resp['error'])
         self.assertIn('something unexpected', resp['error'])
+
+    # ── screen refresh rate before connecting (display_rate.sh) ──────────────
+    def _rate_calls(self, nm):
+        return [c for c in nm.calls if c[0] == 'bash']
+
+    def test_network_on_channel_2_sets_the_screen_rate_before_connecting(self):
+        nm = FakeNM(); nm.scan = [(80, '2', 'CabinNet'), (60, '6', 'Other')]
+        nm.rate_out = '[12:00:00] screen: DSI-1 set to 55 Hz (was 60 Hz): network to connect to is on channel 2'
+        resp, log = connect(nm, ssid='CabinNet', password='pass1234')
+        self.assertTrue(resp['ok'], log)
+        self.assertEqual(self._rate_calls(nm), [['bash', '/home/pi/app/display_rate.sh', '--channel', '2']])
+        i_rate = nm.calls.index(self._rate_calls(nm)[0])
+        i_conn = nm.calls.index(nm.ran('wifi', 'connect')[0])
+        self.assertLess(i_rate, i_conn)
+        self.assertIn(nm.rate_out, log)
+
+    def test_strongest_of_several_access_points_decides(self):
+        nm = FakeNM(); nm.scan = [(40, '1', 'Mesh'), (85, '11', 'Mesh'), (60, '3', 'Mesh')]
+        connect(nm, ssid='Mesh', password='pass1234')
+        self.assertEqual(self._rate_calls(nm)[0][-1], '11')
+
+    def test_stronger_5ghz_signal_doesnt_decide(self):
+        nm = FakeNM(); nm.scan = [(95, '157', 'Dual'), (60, '2', 'Dual')]
+        connect(nm, ssid='Dual', password='pass1234')
+        self.assertEqual(self._rate_calls(nm)[0][-1], '2')
+
+    def test_5ghz_only_network_leaves_the_screen_alone(self):
+        nm = FakeNM(); nm.scan = [(80, '44', 'Fast')]
+        resp, log = connect(nm, ssid='Fast', password='pass1234')
+        self.assertTrue(resp['ok'], log)
+        self.assertEqual(self._rate_calls(nm), [])
+
+    def test_name_with_colon_found_in_the_scan(self):
+        nm = FakeNM(); nm.scan = [(70, '4', 'Shop:Back')]
+        connect(nm, ssid='Shop:Back', password='pass1234')
+        self.assertEqual(self._rate_calls(nm)[0][-1], '4')
+
+    def test_network_not_in_sight_leaves_the_screen_alone(self):
+        nm = FakeNM(); nm.scan = [(70, '1', 'Other')]
+        resp, log = connect(nm, ssid='Hidden', password='pass1234', hidden=True)
+        self.assertTrue(resp['ok'], log)
+        self.assertEqual(self._rate_calls(nm), [])
+
+    def test_screen_rate_trouble_never_stops_the_connect(self):
+        nm = FakeNM(); nm.scan = [(70, '2', 'CabinNet')]; nm.rate_fails = True
+        resp, log = connect(nm, ssid='CabinNet', password='pass1234')
+        self.assertTrue(resp['ok'], log)
+        self.assertTrue(any('screen rate check skipped' in l for l in log), log)
 
     def test_password_never_logged(self):
         for setup in (lambda nm: nm.add('u1', 'HomeNet', 'HomeNet', active=True),

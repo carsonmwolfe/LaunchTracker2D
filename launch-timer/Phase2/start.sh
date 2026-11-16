@@ -29,6 +29,12 @@ for i in $(seq 1 60); do
     sleep 1
 done
 
+# Keep the 7" screen's radio noise off the WiFi channel in use: at its own 60 Hz
+# it blocks 2.4 GHz channels 1-4 and 10-11, so it runs at 55 Hz while the network
+# is on one of those (see display_rate.sh). Re-checked every minute in the loop below.
+SCREEN_RATE="$APP_DIR/display_rate.sh"
+[ -f "$SCREEN_RATE" ] && bash "$SCREEN_RATE" >> "$SERVER_LOG" 2>&1
+
 BROWSER_PIDFILE="/tmp/rangetrack_browser.pid"
 
 # Browser choice is a real hardware trade-off, not gratuitous complexity:
@@ -88,11 +94,16 @@ renderer_count() {
 launch_browser
 BROWSER_PID=$(cat "$BROWSER_PIDFILE" 2>/dev/null)
 MISSING_RENDERER=0
+LOOPS=0
 
 # Supervisor: relaunch the browser if it dies or loses its renderer
 # (systemd handles the server)
 while true; do
     sleep 15
+    LOOPS=$((LOOPS + 1))
+    if [ $((LOOPS % 4)) -eq 0 ] && [ -f "$SCREEN_RATE" ]; then
+        bash "$SCREEN_RATE" >> "$SERVER_LOG" 2>&1
+    fi
     FILE_PID=$(cat "$BROWSER_PIDFILE" 2>/dev/null)
     if [ -n "$FILE_PID" ] && kill -0 "$FILE_PID" 2>/dev/null; then
         BROWSER_PID="$FILE_PID"

@@ -1542,6 +1542,32 @@ def _wifi_log_since(t0):
     except Exception:
         return ''
 
+def _screen_rate_for(ssid):
+    """Before connecting: move the 7" screen's radio noise off the channel this
+    network is on (display_rate.sh). At 60 Hz the screen blocks channels 1-4 (and
+    10-11 some of the time), so a network there can't be joined until it runs at 55 Hz. Best effort:
+    never holds up or fails a connect."""
+    try:
+        out = subprocess.run(['nmcli', '-t', '-f', 'SIGNAL,CHAN,SSID', 'dev', 'wifi', 'list', '--rescan', 'no'],
+                             capture_output=True, text=True, timeout=10).stdout
+        best = None
+        for line in out.splitlines():
+            sig, _, rest = line.partition(':')
+            chan, _, name = rest.partition(':')
+            name = name.replace('\\:', ':').replace('\\\\', '\\')
+            # 2.4 GHz only: 5 GHz isn't affected by the screen, whatever the rate.
+            if name == ssid and sig.isdigit() and chan.isdigit() and 1 <= int(chan) <= 14 \
+                    and (best is None or int(sig) > best[0]):
+                best = (int(sig), chan)
+        if best is None:
+            return
+        r = subprocess.run(['bash', os.path.join(BASE_DIR, 'display_rate.sh'), '--channel', best[1]],
+                           capture_output=True, text=True, timeout=15)
+        if r.stdout.strip():
+            _wlog(r.stdout.strip())
+    except Exception as e:
+        _wlog(f'screen rate check skipped: {e}')
+
 @app.route('/api/wifi/connect', methods=['POST'])
 def wifi_connect():
     data      = request.get_json() or {}
@@ -1631,6 +1657,7 @@ def wifi_connect():
             if res.stderr.strip(): _wlog(f'attempt {n} stderr: {res.stderr.strip()}')
             return res, ok
 
+        _screen_rate_for(ssid)
         result, connected = _attempt(1)
 
         # Fail fast on a wrong password — retrying an auth failure just doubles the

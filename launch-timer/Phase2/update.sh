@@ -52,6 +52,14 @@ WD_INSTALLER="$REPO_DIR/launch-timer/Phase2/install_wifi_watchdog.sh"
 MON_INSTALLER="$REPO_DIR/launch-timer/Phase2/install_monitor.sh"
 [ -f "$MON_INSTALLER" ] && bash "$MON_INSTALLER" 2>&1 | sed "s/^/$LOG_PREFIX /"
 
+# ── Screen refresh rate ────────────────────────────────────────────────────────
+# Keeps the 7" screen's radio noise off the WiFi channel in use (55 Hz while the
+# network is on 2.4 GHz channels 1-4 or 10-11, else the panel's own 60 Hz; see
+# display_rate.sh). start.sh re-checks every minute; this covers a start.sh that
+# was already running before the update. Silent unless it changes something.
+SCREEN_RATE="$REPO_DIR/launch-timer/Phase2/display_rate.sh"
+[ -f "$SCREEN_RATE" ] && bash "$SCREEN_RATE" 2>&1 | sed "s/^/$LOG_PREFIX /"
+
 # ── Sanity checks ──────────────────────────────────────────────────────────────
 
 if [ ! -d "$REPO_DIR/.git" ]; then
