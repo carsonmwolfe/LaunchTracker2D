@@ -2,7 +2,7 @@
 """
 LaunchTracker2D — Backend Server
 Single data source: Launch Library 2 (LL2)
-Weather:           Open-Meteo (free, no rate limit)
+Weather:           MET Norway, through the relay (credit: Settings > Credits)
 
 One background thread refreshes all data every 5 minutes.
 All pages read from /api/data — single source of truth.
@@ -54,7 +54,7 @@ def _cors(response):
 SETTINGS_FILE = os.path.join(BASE_DIR, 'settings.json')
 LL2_BASE      = 'https://ll.thespacedevs.com/2.3.0'
 LL2_TIMEOUT   = 15
-RELAY_URL     = 'http://45.55.245.193'  # DO relay — Pi fetches from here instead of LL2 directly
+RELAY_URL     = os.environ.get('RANGETRACK_RELAY', 'http://45.55.245.193')  # DO relay — Pi fetches from here instead of LL2 directly
 _wake_until   = 0  # Unix timestamp set by /api/wake — holds brightness after tap-to-wake
 
 # ── Email alerts ──────────────────────────────────────────────────────────────
@@ -198,54 +198,27 @@ _weather_cache = {'data': None, 'fetched': 0}
 WEATHER_TTL = 900  # 15 min
 
 def _fetch_weather():
-    """Fetch current weather for THIS unit's site — not the launch pad.
+    """Current weather for THIS unit's site — not the launch pad.
     Uses the site setting (cape/vandenberg) so a Cape unit always shows Cape
-    weather, regardless of where the next launch happens to be. The relay's
-    shared weather is pad-based (e.g. a China launch), which is wrong for the
-    ambient display — pad conditions belong in the liftoff forecast instead."""
+    weather, regardless of where the next launch happens to be. Pad conditions
+    belong in the liftoff forecast instead.
+    Comes from MET Norway through the relay (one cached source for every unit,
+    as MET's terms ask). Returns None on failure so the last good reading stays up."""
     site = _load_settings().get('site', 'cape')
     lat, lon = SITE_COORDS.get(site, SITE_COORDS['cape'])
-    url = (
-        f'https://api.open-meteo.com/v1/forecast'
-        f'?latitude={lat}&longitude={lon}'
-        '&current=temperature_2m,relative_humidity_2m,precipitation,'
-        'weather_code,cloud_cover,wind_speed_10m,wind_direction_10m'
-        '&daily=sunrise,sunset'
-        '&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto'
-    )
     try:
-        r = requests.get(url, timeout=10)
+        r = requests.get(f'{RELAY_URL}/api/weather/site', params={'lat': lat, 'lon': lon}, timeout=10)
         r.raise_for_status()
-        data  = r.json()
-        c     = data['current']
-        daily = data.get('daily', {})
-        wmo   = c.get('weather_code', 0)
-        temp_f = round(c['temperature_2m'], 1)
-        wind_deg = c.get('wind_direction_10m', 0)
-        result = {
-            'temp_f':      temp_f,
-            'temp_c':      round((temp_f - 32) * 5 / 9, 1),
-            'condition':   _WMO_CONDITION.get(wmo, 'clear'),
-            'label':       _WMO_LABELS.get(wmo, f'Code {wmo}'),
-            'weather_code': wmo,
-            'humidity':    c.get('relative_humidity_2m', 0),
-            'wind_speed':  round(c.get('wind_speed_10m', 0), 1),
-            'wind_dir':    _WIND_DIRS[int((wind_deg + 11.25) / 22.5) % 16],
-            'precip':      c.get('precipitation', 0),
-            'cloud_cover': c.get('cloud_cover', 0),
-            'sunrise':     (daily.get('sunrise') or [None])[0],
-            'sunset':      (daily.get('sunset')  or [None])[0],
-        }
-        print(f'[{_ts()}] Weather (direct): {result["label"]}, {temp_f}°F, '
+        result = r.json()
+        if 'temp_f' not in result:
+            raise ValueError(result.get('error', 'bad response'))
+        print(f'[{_ts()}] Weather: {result["label"]}, {result["temp_f"]}°F, '
               f'{result["wind_speed"]} mph {result["wind_dir"]}, '
               f'{result["cloud_cover"]}% cloud')
         return result
     except Exception as e:
         print(f'[{_ts()}] Weather error: {e}')
-    return {
-        'condition': 'clear', 'label': 'Unknown', 'temp_f': 75, 'temp_c': 24,
-        'humidity': 60, 'wind_speed': 10, 'wind_dir': 'E', 'precip': 0, 'cloud_cover': 0,
-    }
+        return None
 
 _WEATHER_DEFAULT = {
     'condition': 'clear', 'label': 'Loading...', 'temp_f': 0, 'temp_c': 0,
@@ -255,7 +228,7 @@ _WEATHER_DEFAULT = {
 LIFTOFF_WX_TTL = 1800  # 30 min
 
 def _fetch_liftoff_weather():
-    """Fetch Open-Meteo hourly forecast for the T-0 hour of the next launch."""
+    """Forecast for the T-0 hour of the next launch, at its pad (MET Norway via the relay)."""
     launches = _data_cache.get('launches', [])
     if not launches:
         return None
@@ -271,36 +244,14 @@ def _fetch_liftoff_weather():
         return None
     lat, lon = _get_location()
     try:
-        r = requests.get('https://api.open-meteo.com/v1/forecast', params={
-            'latitude': lat, 'longitude': lon,
-            'hourly': 'weather_code,wind_speed_10m,cloud_cover,precipitation',
-            'wind_speed_unit': 'mph',
-            'timezone': 'UTC',
-            'forecast_days': 7,
-        }, timeout=10)
+        r = requests.get(f'{RELAY_URL}/api/weather/at',
+                         params={'lat': lat, 'lon': lon, 't': t0_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}, timeout=10)
         r.raise_for_status()
-        data   = r.json()
-        hourly = data.get('hourly', {})
-        times  = hourly.get('time', [])
-        prefix = t0_dt.strftime('%Y-%m-%dT%H')
-        idx    = next((i for i, t in enumerate(times) if t.startswith(prefix)), None)
-        if idx is None:
-            return None
-        wmo   = (hourly.get('weather_code') or [])[idx] if idx < len(hourly.get('weather_code') or []) else 0
-        wind  = round((hourly.get('wind_speed_10m') or [])[idx], 1) if idx < len(hourly.get('wind_speed_10m') or []) else 0
-        cloud = (hourly.get('cloud_cover') or [])[idx] if idx < len(hourly.get('cloud_cover') or []) else 0
-        precip= (hourly.get('precipitation') or [])[idx] if idx < len(hourly.get('precipitation') or []) else 0
-        result = {
-            'condition':    _WMO_CONDITION.get(wmo, 'clear'),
-            'label':        _WMO_LABELS.get(wmo, f'Code {wmo}'),
-            'weather_code': wmo,
-            'wind_speed':   wind,
-            'cloud_cover':  cloud,
-            'precip':       precip,
-            't0_hour':      times[idx],
-        }
-        print(f'[{_ts()}] Liftoff wx @ {times[idx]}: {result["label"]}, {wind}mph, {cloud}% cloud')
-        return result
+        result = r.json()
+        if result:
+            print(f'[{_ts()}] Liftoff wx @ {result["t0_hour"]}: {result["label"]}, '
+                  f'{result["wind_speed"]}mph, {result["cloud_cover"]}% cloud')
+        return result or None
     except Exception as e:
         print(f'[{_ts()}] Liftoff weather error: {e}')
         return None
@@ -733,8 +684,11 @@ def _background_thread():
         if now - _weather_cache['fetched'] >= WEATHER_TTL:
             data = _fetch_weather()
             with _weather_lock:
-                _weather_cache['data']    = data
-                _weather_cache['fetched'] = now
+                if data:
+                    _weather_cache['data']    = data
+                    _weather_cache['fetched'] = now
+                else:   # keep the last reading; try again on the next pass
+                    _weather_cache['fetched'] = now - WEATHER_TTL + 120
 
 _UNIT_ID_FILE = '/home/pi/.rangetrack_unit_id'
 

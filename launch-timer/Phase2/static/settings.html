@@ -45,6 +45,11 @@
     .top-title-wrap { flex: 1; text-align: center; }
     .top-title { font-size: 10px; color: #fff; }
     .top-sub { font-size: 6px; color: rgba(0,232,122,0.5); margin-top: 2px; }
+    .credits-btn {
+      font-family: 'Press Start 2P', monospace; font-size: 8px;
+      background: #08121c; border: 2px solid #4a9ede; color: #4a9ede;
+      padding: 0 10px; align-self: stretch; display: flex; align-items: center;
+    }
     .save-indicator { font-size: 7px; color: #00e87a; padding: 5px 10px; border: 1px solid rgba(0,232,122,0.3); background: rgba(0,232,122,0.08); min-width: 80px; text-align: center; }
 
     /* BODY */
@@ -232,6 +237,7 @@
       <div class="top-sub">// RANGETRACK · CONFIGURATION //</div>
     </div>
     <div class="save-indicator" id="save-indicator" style="visibility:hidden;">✓ SAVED</div>
+    <button class="credits-btn" onclick="goCredits()">CREDITS</button>
   </div>
 
   <div class="setup-banner" id="setup-banner">
@@ -488,6 +494,7 @@
       window.location = '/';
     }
     function goWifi()      { window.location = '/wifi'; }
+    function goCredits()   { window.location = '/static/credits.html'; }
     function rebootPi() {
       if (confirm('Reboot the Pi?')) {
         fetch('/api/reboot', { method: 'POST' }).catch(() => {});

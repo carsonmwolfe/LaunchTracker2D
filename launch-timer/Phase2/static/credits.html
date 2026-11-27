@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=800, initial-scale=1">
+  <title>Credits</title>
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet"><style>@font-face{font-family:"Press Start 2P";src:url("/static/fonts/PressStart2P.woff2") format("woff2");}</style>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; image-rendering: pixelated; }
+    * { cursor: none !important; }
+    body {
+      background: #0a0e14; color: #fff;
+      font-family: 'Press Start 2P', monospace;
+      width: 800px; height: 480px; overflow: hidden;
+      display: flex; flex-direction: column; position: relative;
+    }
+    .scanlines {
+      position: absolute; inset: 0;
+      background: repeating-linear-gradient(0deg, transparent, transparent 3px, rgba(0,0,0,0.1) 3px, rgba(0,0,0,0.1) 4px);
+      pointer-events: none; z-index: 50;
+    }
+
+    /* TOP BAR (same as Settings) */
+    .topbar {
+      height: 36px; flex-shrink: 0; background: #0d1620; border-bottom: 3px solid #00e87a;
+      display: flex; align-items: center; padding: 0 12px; gap: 10px;
+    }
+    .back-btn {
+      font-family: 'Press Start 2P', monospace; font-size: 9px;
+      background: #0a1a10; border: 2px solid #00e87a; color: #00e87a;
+      padding: 0 12px; align-self: stretch; display: flex; align-items: center;
+    }
+    .top-sqs { display: flex; gap: 5px; }
+    .top-sq { width: 10px; height: 10px; }
+    .top-title-wrap { flex: 1; text-align: center; padding-right: 110px; }
+    .top-title { font-size: 10px; color: #fff; }
+    .top-sub { font-size: 6px; color: rgba(0,232,122,0.5); margin-top: 2px; }
+
+    /* CARDS */
+    .grid {
+      flex: 1; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr 1fr;
+      gap: 0; overflow: hidden;
+    }
+    .card {
+      padding: 10px 14px; border-bottom: 2px solid #1a2030; border-right: 2px solid #1a2030;
+      display: flex; flex-direction: column; gap: 6px; position: relative; min-height: 0;
+    }
+    .card:nth-child(2n) { border-right: none; }
+    .card::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; }
+    .c-green::before  { background: #00e87a; }
+    .c-blue::before   { background: #4a9ede; }
+    .c-yellow::before { background: #ffd93d; }
+    .c-orange::before { background: #ff9933; }
+    .label { font-size: 7px; letter-spacing: 0.08em; }
+    .c-green .label  { color: #00e87a; }
+    .c-blue .label   { color: #4a9ede; }
+    .c-yellow .label { color: #ffd93d; }
+    .c-orange .label { color: #ff9933; }
+    .name { font-size: 9px; color: #fff; line-height: 1.6; }
+    .link { font-size: 7px; color: rgba(255,255,255,0.55); }
+    .note { font-size: 7px; color: rgba(255,255,255,0.38); line-height: 1.8; }
+
+    /* FOOTER */
+    .footer {
+      height: 44px; flex-shrink: 0; background: #0d1620; border-top: 3px solid #00e87a;
+      display: flex; align-items: center; padding: 0 14px;
+      font-size: 6px; color: rgba(255,255,255,0.45); line-height: 1.9;
+    }
+  </style>
+</head>
+<body>
+  <div class="scanlines"></div>
+
+  <div class="topbar">
+    <button class="back-btn" onclick="goBack()">← BACK</button>
+    <div class="top-sqs">
+      <div class="top-sq" style="background:#00e87a;"></div>
+      <div class="top-sq" style="background:#4a9ede;"></div>
+      <div class="top-sq" style="background:#ffd93d;"></div>
+    </div>
+    <div class="top-title-wrap">
+      <div class="top-title">CREDITS</div>
+      <div class="top-sub">// RANGETRACK · DATA &amp; THANKS //</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card c-green">
+      <div class="label">LAUNCH DATA</div>
+      <div class="name">The Space Devs<br>Launch Library 2</div>
+      <div class="link">thespacedevs.com</div>
+      <div class="note">Launch times, missions, events and mission patches.</div>
+    </div>
+
+    <div class="card c-blue">
+      <div class="label">WEATHER</div>
+      <div class="name">Data from<br>MET Norway</div>
+      <div class="link">api.met.no · CC BY 4.0</div>
+      <div class="note">The Norwegian Meteorological Institute. Adapted for display.</div>
+    </div>
+
+    <div class="card c-yellow">
+      <div class="label">MISSION PATCHES</div>
+      <div class="name">Via Launch Library 2</div>
+      <div class="note">Patches belong to their agencies and companies and are shown to identify each mission.</div>
+    </div>
+
+    <div class="card c-orange">
+      <div class="label">FONT</div>
+      <div class="name">Press Start 2P<br>by CodeMan38</div>
+      <div class="link">SIL Open Font License 1.1</div>
+    </div>
+
+    <div class="card c-green">
+      <div class="label">PIXEL ART</div>
+      <div class="name">Drawn for RangeTrack</div>
+      <div class="note">Rockets, pads, towers and landmarks are original pixel art.</div>
+    </div>
+
+    <div class="card c-blue">
+      <div class="label">SOFTWARE</div>
+      <div class="name">Open source</div>
+      <div class="note">Python, Flask, Requests, Chromium / WebKit and Raspberry Pi OS, under their own open-source licenses.</div>
+    </div>
+  </div>
+
+  <div class="footer">
+    Rocket and company names belong to their owners. RangeTrack is not affiliated with or endorsed by any launch provider or space agency.
+  </div>
+
+<script>
+  // Back returns to Settings (inside the home screen's page frame or on its own)
+  function goBack() { window.location = '/settings'; }
+</script>
+<script src="/static/js/notify.js"></script>
+</body>
+</html>
