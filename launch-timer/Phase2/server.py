@@ -1447,6 +1447,56 @@ def wifi_diag():
         out['power_save'] = f'err:{e}'
     return jsonify(out)
 
+@app.route('/api/wifi/watchdog_log')
+def wifi_watchdog_log():
+    """Last N lines of the WiFi watchdog's log, for units we can't log in to."""
+    try:
+        n = max(1, min(int(request.args.get('n', 80)), 300))
+    except ValueError:
+        n = 80
+    try:
+        with open('/home/pi/wifi_watchdog.log', errors='replace') as f:
+            lines = f.readlines()
+        return jsonify({'lines': [l.rstrip() for l in lines[-n:]]})
+    except Exception as e:
+        return jsonify({'lines': [], 'error': str(e)})
+
+# ── Field test of the watchdog's "connected but cut off" steps (wifi_cutoff_test.sh).
+# Starting it takes the Pi off the network for up to 30 minutes and ends with the
+# watchdog restarting the Pi, so it's accepted only over Tailscale. Stopping it puts
+# the network back, so that's accepted from anywhere (during the test the Pi is
+# reachable only from its own network).
+_CUTOFF_UNIT = 'rangetrack-cutoff-test'
+
+def _from_tailscale():
+    import ipaddress
+    try:
+        return ipaddress.ip_address(request.remote_addr) in ipaddress.ip_network('100.64.0.0/10')
+    except ValueError:
+        return False
+
+@app.route('/api/wifi/cutoff_test', methods=['POST'])
+def wifi_cutoff_test_start():
+    if not _from_tailscale():
+        return jsonify({'ok': False, 'error': 'only over Tailscale'}), 403
+    mins = (request.get_json(silent=True) or {}).get('minutes', 25)
+    if not isinstance(mins, int) or isinstance(mins, bool) or not 1 <= mins <= 30:
+        return jsonify({'ok': False, 'error': 'minutes must be 1-30'}), 400
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'wifi_cutoff_test.sh')
+    r = subprocess.run(['sudo', '-n', 'systemd-run', f'--unit={_CUTOFF_UNIT}', '--collect', '--quiet',
+                        '/bin/bash', script, str(mins)], capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:   # e.g. one is already running
+        return jsonify({'ok': False, 'error': (r.stderr or r.stdout).strip()[:300]}), 409
+    print(f'[{_ts()}] WiFi cut-off test started for {mins} min')
+    return jsonify({'ok': True, 'minutes': mins})
+
+@app.route('/api/wifi/cutoff_test/stop', methods=['POST'])
+def wifi_cutoff_test_stop():
+    r = subprocess.run(['sudo', '-n', 'systemctl', 'stop', _CUTOFF_UNIT],
+                       capture_output=True, text=True, timeout=20)
+    print(f'[{_ts()}] WiFi cut-off test stop requested (rc {r.returncode})')
+    return jsonify({'ok': r.returncode == 0, 'error': (r.stderr or '').strip()[:300]})
+
 @app.route('/api/wifi/restart', methods=['POST'])
 def wifi_restart():
     """Restart NetworkManager — clears stuck state without full reboot."""
