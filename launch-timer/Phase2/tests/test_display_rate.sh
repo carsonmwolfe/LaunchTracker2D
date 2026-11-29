@@ -159,6 +159,11 @@ new; on 6; touch "$W/gw_down" "$W/net_down"; echo "$(ago 400)" > "$W/run/rangetr
 check "ch6 at 60 Hz cut off 6+ min -> tries 55 Hz" "$(calls)" "$SET55"
 check "  says it's trying the other rate" "$(said 'trying the other rate')" "1"
 check "  remembered as the other rate" "$(awk '{print $2}' "$W/run/rangetrack-screen-rate")" "other"
+new; on 36; touch "$W/gw_down" "$W/net_down"; echo "$(ago 400)" > "$W/run/rangetrack-screen-trouble"; run
+check "5 GHz (ch36) at 60 Hz cut off 6+ min: no rate change (replay of 2026-11-28)" "$(calls)" ""
+check "  and no trouble timer left" "$([ -e "$W/run/rangetrack-screen-trouble" ] && echo left || echo cleared)" "cleared"
+new "$AT55"; on 36; touch "$W/gw_down" "$W/net_down"; run
+check "5 GHz cut off at 55 Hz -> back to 60 Hz, nothing else" "$(calls)" "$SET60"
 
 echo "── offline"
 new; saved u1 yes "" "Home Net"; printf '%s\n' "90:6:Neighbour" "72:1:Home Net" > "$W/scan"; run

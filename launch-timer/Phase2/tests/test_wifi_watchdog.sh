@@ -39,6 +39,9 @@ case "$args" in
       echo "lo:connected (externally)"; exit 0 ;;
   *" device wifi list "*) cat "$W/visible" 2>/dev/null | esc; exit 0 ;;
   *" device wifi rescan "*) exit 0 ;;
+  *" -f UUID,DEVICE connection show --active "*)
+      [ -f "$W/active_uuid" ] && echo "$(cat "$W/active_uuid"):wlan0"
+      echo "lo-uuid-0000:lo"; exit 0 ;;
   *" -f UUID,TYPE connection show "*)
       for d in "$W"/profiles/*/; do u=$(basename "$d"); echo "$u:$(cat "$d/type")"; done
       echo "lo-uuid-0000:loopback"; exit 0 ;;
@@ -59,6 +62,8 @@ case "$args" in
       [ -f "$W/fixed_by_mac" ] && [ "$(cat "$d/cloned_mac" 2>/dev/null)" = stable ] && rc=0
       [ -f "$W/fixed_by_pmf" ] && [ "$(cat "$d/pmf" 2>/dev/null)" = disable ] && rc=0
       echo "attempt $uuid fwdebug=$(cat "$W/fw_debug" 2>/dev/null) autoconnect=$(cat "$W/dev_autoconnect")" >> "$W/calls"
+      # A cut-off link that a reconnect clears
+      [ "$rc" = 0 ] && [ -f "$W/fixed_by_reconnect" ] && rm -f "$W/gw_down" "$W/net_down" && echo REACHABLE > "$W/neigh"
       if [ "$rc" = 0 ]; then echo connected > "$W/state"; echo "Connection successfully activated"
       else echo "Error: Connection activation failed: (7) Secrets were required, but not provided." >&2; fi
       exit "$rc" ;;
@@ -76,6 +81,8 @@ echo "systemctl $*" >> "$W/calls"
 EOF
 cat > "$T/bin/pgrep" <<'EOF'
 #!/bin/bash
+# update.sh running: $W/update_running
+case "$*" in *update.sh*) [ -f "$W/update_running" ]; exit ;; esac
 # Another nmcli is running: for good (other_nmcli), or for the next N checks (other_nmcli_checks)
 n=$(cat "$W/other_nmcli_checks" 2>/dev/null)
 if [ "${n:-0}" -gt 0 ]; then echo $((n - 1)) > "$W/other_nmcli_checks"; exit 0; fi
@@ -120,6 +127,7 @@ if [ "$1" = brcmfmac ]; then
     [ -f "$W/no_addon_autoload" ] || mkdir -p "$M/brcmfmac_wcc"
     [ -f "$W/chip_dead" ] || mkdir -p "$N/wlan0"
     [ -f "$W/fixed_by_chip_reset" ] && for d in "$W"/profiles/*/; do echo 0 > "$W/up_rc_$(basename "$d")"; done
+    [ -f "$W/cutoff_fixed_by_chip_reset" ] && rm -f "$W/gw_down" "$W/net_down" "$W/arp_down" && echo REACHABLE > "$W/neigh"
 fi
 exit 0
 EOF
@@ -127,6 +135,32 @@ cat > "$T/bin/journalctl" <<'EOF'
 #!/bin/bash
 echo "journalctl $*" >> "$W/calls"
 cat "$W/kernel_log" 2>/dev/null
+EOF
+# ip: the default route from $W/route; the router's ARP state from $W/neigh
+# (a chip reset or a flush forgets it until the router answers again).
+cat > "$T/bin/ip" <<'EOF'
+#!/bin/bash
+echo "ip $*" >> "$W/calls"
+case "$*" in
+  "-4 route show default dev wlan0") cat "$W/route" 2>/dev/null ;;
+  "neigh flush to "*) [ -f "$W/arp_down" ] && echo FAILED > "$W/neigh" ;;
+  "neigh show to "*) [ -s "$W/neigh" ] && echo "192.168.1.1 dev wlan0 lladdr 02:00:00:00:00:01 $(cat "$W/neigh")" ;;
+  *) echo "UNHANDLED ip $*" >> "$W/calls"; exit 99 ;;
+esac
+exit 0
+EOF
+# ping: the router answers unless $W/gw_down; the internet unless $W/net_down.
+cat > "$T/bin/ping" <<'EOF'
+#!/bin/bash
+echo "ping $*" >> "$W/calls"
+case "${!#}" in
+  1.1.1.1) [ ! -f "$W/net_down" ] ;;
+  *)       [ ! -f "$W/gw_down" ] ;;
+esac
+EOF
+cat > "$T/bin/reboot-fake" <<'EOF'
+#!/bin/bash
+echo "REBOOT" >> "$W/calls"
 EOF
 cat > "$T/bin/sleep" <<'EOF'
 #!/bin/bash
@@ -147,7 +181,17 @@ new_world() {   # fresh simulated unit: NM up, wlan0 in state $1
     export WATCHDOG_SYS_MODULE="$W/sys/module" WATCHDOG_SYS_NET="$W/sys/class/net"
     # Never the real driver: no debug parameter unless a test creates this file
     export WATCHDOG_FW_DEBUG="$W/fw_debug" WATCHDOG_DIAG_LOG="$W/wd_diag.log"
+    # The router and internet answer; restarts are recorded, never real
+    echo "default via 192.168.1.1 dev wlan0 proto dhcp metric 600" > "$W/route"; echo REACHABLE > "$W/neigh"
+    export WATCHDOG_REBOOT_STAMP="$W/last_restart" WATCHDOG_REBOOT_CMD="$T/bin/reboot-fake"
 }
+cut_off() {     # connected on "HomeNet 2.4", but nothing gets through, not even ARP
+    echo u24 > "$W/active_uuid"; touch "$W/gw_down" "$W/net_down" "$W/arp_down"; echo FAILED > "$W/neigh"
+}
+cut_since() {   # cut_since <seconds ago> <runs so far>
+    printf 'cutoff_since=%s\ncutoff_runs=%s\nlast_chip_reset=%s\n' $(( $(date +%s) - $1 )) "$2" "${3:-0}" > "$WATCHDOG_STATE"
+}
+restarts() { exact 'REBOOT'; }
 profile() {     # profile <uuid> <name> <ssid> <priority> [timestamp] [autoconnect] [hidden] [key-mgmt]
     local d="$W/profiles/$1"; mkdir -p "$d"
     echo 802-11-wireless > "$d/type"; echo "$2" > "$d/id"; echo "$3" > "$d/ssid"
@@ -547,6 +591,103 @@ echo "44. chip without a firmware choice -> skipped, break as before"
 new_world disconnected; field_networks; visible "HomeNet 2.4"; offline_hour
 run
 check "no switch, 60 min break" "$(fw_sets),$(break_mins)" "0,60"
+
+echo "46. connected and the router answers -> nothing, no ARP flush"
+new_world connected; field_networks; echo u24 > "$W/active_uuid"
+run; run; run
+check "no reconnect, reset or restart" "$(ups)|$(chip_resets)|$(restarts)" "|0|0"
+check "no ARP flush" "$(count 'neigh flush')" "0"
+check "nothing logged" "$([ -s "$WATCHDOG_LOG" ] && echo logged || echo quiet)" "quiet"
+
+echo "47. router ignores ping, internet works -> fine"
+new_world connected; field_networks; echo u24 > "$W/active_uuid"; touch "$W/gw_down"
+run; run; run
+check "nothing done" "$(ups)|$(chip_resets)|$(restarts)|$(st cutoff_runs)" "|0|0|0"
+
+echo "48. router ignores ping, internet down, router answers ARP (an internet outage) -> fine"
+new_world connected; field_networks; echo u24 > "$W/active_uuid"; touch "$W/gw_down" "$W/net_down"
+run; run; run; run; run; run; run
+check "nothing done" "$(ups)|$(chip_resets)|$(restarts)|$(st cutoff_runs)" "|0|0|0"
+check "asked the router's address afresh" "$(count 'neigh flush to 192.168.1.1 dev wlan0')" "7"
+
+echo "49. replay of 2026-11-28: connected but cut off -> reconnect, chip reset, then restart"
+new_world connected; field_networks; cut_off
+run; run
+check "runs 1-2: noticed, nothing done yet" "$(ups)|$(chip_resets)|$(st cutoff_runs)" "|0|2"
+check "  logged once" "$(grep -c "connected, but the router doesn't answer" "$WATCHDOG_LOG")" "1"
+run
+check "run 3 (~5 min): reconnects the network in use" "$(ups)" "u24"
+check "  logged" "$(grep -c 'reconnecting "HomeNet 2.4"' "$WATCHDOG_LOG")" "1"
+run; run
+check "runs 4-5: nothing more" "$(ups)|$(chip_resets)" "u24|0"
+run
+check "run 6 (~11 min): chip reset" "$(chip_resets)" "1"
+check "  logged why" "$(grep -c 'resetting the WiFi chip (connected but cut off' "$WATCHDOG_LOG")" "1"
+run; run; run
+check "no second reset or restart before 20 min" "$(chip_resets)|$(restarts)" "1|0"
+sed -i.bak "s/^cutoff_since=.*/cutoff_since=$(( $(date +%s) - 1210 ))/" "$WATCHDOG_STATE"; run
+check "20 min: restarts the Pi" "$(restarts)" "1"
+check "  logged" "$(grep -c 'restarting the Pi' "$WATCHDOG_LOG")" "1"
+check "  time of the restart kept on the SD card" "$(( $(date +%s) - $(cat "$WATCHDOG_REBOOT_STAMP") < 5 ))" "1"
+check "  counters cleared before it" "$(st cutoff_runs),$(st cutoff_since)" "0,0"
+
+echo "50. after the restart, cut off again within 6 hours -> no second restart"
+rm -f "$WATCHDOG_STATE"; : > "$W/calls"          # /run is empty after a restart
+cut_since 1300 9; run
+check "no restart" "$(restarts)" "0"
+i=0; while [ $i -lt 15 ]; do run; i=$((i+1)); done
+check "says why, but not every run" "$(grep -c 'so not again yet' "$WATCHDOG_LOG")" "1"
+echo $(( $(date +%s) - 21700 )) > "$WATCHDOG_REBOOT_STAMP"; run
+check "allowed again after 6 hours" "$(restarts)" "1"
+
+echo "51. reconnect fixes it -> stops there"
+new_world connected; field_networks; cut_off; up_ok u24; touch "$W/fixed_by_reconnect"
+run; run; run; run
+check "reconnected once, no chip reset" "$(ups)|$(chip_resets)" "u24|0"
+check "counters cleared" "$(st cutoff_runs),$(st cutoff_since)" "0,0"
+check "logged how long it lasted" "$(grep -c 'the network answers again (was cut off ~' "$WATCHDOG_LOG")" "1"
+i=0; while [ $i -lt 12 ]; do run; i=$((i+1)); done
+check "no restart later" "$(restarts)" "0"
+
+echo "52. chip reset fixes it -> no restart"
+new_world connected; field_networks; cut_off; touch "$W/cutoff_fixed_by_chip_reset"
+i=0; while [ $i -lt 12 ]; do run; i=$((i+1)); done
+sed -i.bak "s/^cutoff_since=.*/cutoff_since=$(( $(date +%s) - 1300 ))/" "$WATCHDOG_STATE"; run
+check "one chip reset, no restart" "$(chip_resets)|$(restarts)" "1|0"
+check "back to normal" "$(st cutoff_runs)" "0"
+
+echo "53. chip reset done in the last hour -> skipped; restart still comes at 20 min"
+new_world connected; field_networks; cut_off
+cut_since 1250 8 "$(( $(date +%s) - 600 ))"; run
+check "no chip reset, restart" "$(chip_resets)|$(restarts)" "0|1"
+
+echo "54. an update is running -> the restart waits a run"
+new_world connected; field_networks; cut_off; touch "$W/update_running"
+cut_since 1300 9; run
+check "no restart, logged" "$(restarts)|$(grep -c 'an update is running' "$WATCHDOG_LOG")" "0|1"
+rm "$W/update_running"; run
+check "restart once it's done" "$(restarts)" "1"
+
+echo "55. no default route over WiFi -> nothing to test, nothing done"
+new_world connected; field_networks; cut_off; : > "$W/route"
+run; run; run; run; run; run
+check "nothing done, no pings" "$(ups)|$(chip_resets)|$(count '^ping')" "|0|0"
+
+echo "56. cut off, then a real disconnect -> the offline steps take over, cut-off clock kept"
+new_world connected; field_networks; cut_off
+run; run
+echo disconnected > "$W/state"; run
+check "cut-off count kept while disconnected" "$(st cutoff_runs)" "2"
+echo connected > "$W/state"; rm -f "$W/gw_down" "$W/net_down" "$W/arp_down"; echo REACHABLE > "$W/neigh"; run
+check "connected and answering -> cleared" "$(st cutoff_runs),$(st cutoff_since)" "0,0"
+
+echo "57. --dry-run while cut off -> prints the plan, changes nothing"
+new_world connected; field_networks; cut_off
+run --dry-run
+check "no flush, reconnect, reset, restart or state" "$(count 'neigh flush')|$(count 'connection up')|$(chip_resets)|$(restarts)|$([ -e "$WATCHDOG_STATE" ] && echo state || echo none)" "0|0|0|0|none"
+check "prints the reconnect it would do" "$(grep -c 'would reconnect "HomeNet 2.4"' "$W/out")" "1"
+cut_since 1300 9; run --dry-run
+check "prints the restart it would do" "$(grep -c 'would restart the Pi' "$W/out")|$(restarts)" "1|0"
 
 echo "45. nmcli calls the fake didn't understand (would mean a wrong command)"
 grep -h "UNHANDLED" "$T"/w*/calls 2>/dev/null | sort -u
