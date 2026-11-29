@@ -48,7 +48,7 @@ fi
 ( s=$(date +%s%3N); timeout -k 1 4 getent hosts github.com >/dev/null 2>&1; rc=$?
   echo "$rc $(( $(date +%s%3N) - s ))" >"$TMP/dns" ) &
 ( timeout -k 1 7 curl -s -m 5 -o /dev/null -w '%{http_code} %{time_total}' \
-    http://45.55.245.193/api/units >"$TMP/relay" 2>/dev/null ) &
+    http://45.55.245.193/api/health >"$TMP/relay" 2>/dev/null ) &   # open; /api/units needs a login since 2026-11-26
 ( timeout -k 1 5 tailscale status --json --peers=false 2>/dev/null \
     | grep -m1 -o '"BackendState": *"[A-Za-z]*"' >"$TMP/ts" ) &
 
