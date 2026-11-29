@@ -142,7 +142,7 @@ EOF
 cat > "$T/bin/journalctl" <<'EOF'
 #!/bin/bash
 echo "journalctl $*" >> "$W/calls"
-cat "$W/kernel_log" 2>/dev/null
+case " $* " in *" -k "*) cat "$W/kernel_log" 2>/dev/null ;; esac
 EOF
 # ip: the default route from $W/route; the router's ARP state from $W/neigh
 # (a chip reset or a flush forgets it until the router answers again).
@@ -199,6 +199,7 @@ cat > "$T/bin/sleep" <<'EOF'
 #!/bin/bash
 # Instant; optionally kills the watchdog during its 60s WiFi-off (simulates being cut short)
 if [ "$1" = 60 ] && [ -f "$W/kill_during_radio_off" ]; then rm -f "$W/kill_during_radio_off"; kill -9 $PPID; fi
+[ "$1" = 10 ] && [ -f "$W/fw_debug" ] && echo "fw_debug during 10s wait: $(cat "$W/fw_debug")" >> "$W/calls"
 exit 0
 EOF
 chmod +x "$T/bin/"*
@@ -779,6 +780,21 @@ run; run; run
 check "chip reset didn't" "$(grep -c 'still no answer after the chip reset' "$WATCHDOG_LOG")" "1"
 new_world connected; field_networks; cut_off; touch "$W/cutoff_fixed_by_chip_reset"; cut_since 700 5; run
 check "chip reset fixed it" "$(grep -c 'the network answers again: the chip reset fixed it' "$WATCHDOG_LOG")" "1"
+
+echo "64. flow control stuck (Raspberry Pi bug 7723's signature) -> named as the chip side"
+new_world connected; field_networks; cut_off; chip_world chip_stuck
+printf 'intrcount:    5043\nfcqueued:     4870\ntx_sderrs:    0\nfc_xoff:      7\nfc_xon:       6\nf2txdata:     77\n' > "$W/debugfs/counters"
+run
+check "reading" "$(grep -c 'flow control stuck): the Pi.s chip side, like Raspberry Pi bug 7723' "$WATCHDOG_LOG")" "1"
+check "raw driver counters saved" "$(grep -c '^--- driver counters' "$W/wd_diag.log")" "1"
+
+echo "65. the chip's console is recorded for 10 s, then switched back off"
+new_world connected; field_networks; cut_off; chip_world ap_silent; echo 0 > "$W/fw_debug"
+printf 'Nov 28 18:41:02.000001 rangetrack5 kernel: brcmfmac: CONSOLE: 012345.678 wl0: wlc_prep_sdu: allocfrag failed\n' > "$W/kernel_log"
+run
+check "console lines saved" "$(grep -c 'CONSOLE: .*allocfrag failed' "$W/wd_diag.log")" "1"
+check "debug flag back to what it was" "$(cat "$W/fw_debug"),$(st fw_debug_on)" "0,0"
+check "it was on meanwhile (0x100000)" "$(grep '^fw_debug during 10s wait' "$W/calls" | awk '{print $NF}')" "1048576"
 
 echo "45. nmcli calls the fake didn't understand (would mean a wrong command)"
 grep -h "UNHANDLED" "$T"/w*/calls 2>/dev/null | sort -u

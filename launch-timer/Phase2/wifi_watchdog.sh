@@ -462,8 +462,11 @@ cutoff_counters() {
     for f in tx_packets rx_packets tx_dropped rx_dropped tx_errors; do
         printf 'if_%s=%s ' "$f" "$(cat "$s/$f" 2>/dev/null || echo ?)"
     done
-    awk -F: '$1 ~ /^(fcqueued|tx_sderrs|rxc_errors|fc_xoff|fc_xon|f2rxdata|intrcount)$/ {
+    awk -F: '$1 ~ /^(fcqueued|tx_sderrs|rxc_errors|fc_xoff|fc_xon|f2txdata|f2rxdata|intrcount)$/ {
         gsub(/[^0-9]/, "", $2); printf "bus_%s=%s ", $1, $2 }' "$WIFI_DEBUGFS/counters" 2>/dev/null
+    run_limited 5 tc -s qdisc show dev "$IFACE" 2>/dev/null | awk '
+        /dropped/ && !d { if (match($0, /dropped [0-9]+/)) { d = 1; printf "q_dropped=%s ", substr($0, RSTART + 8, RLENGTH - 8) } }
+        /backlog/ && !b { if (match($0, /[0-9]+p/)) { b = 1; printf "q_backlog=%s ", substr($0, RSTART, RLENGTH - 1) } }' 
     run_limited 5 iw dev "$IFACE" station dump 2>/dev/null | awk -F: '
         { v = $2; gsub(/^[ \t]+|[ \t]+$/, "", v) }
         $1 ~ /tx packets/    { printf "chip_tx=%d ", v }
@@ -487,7 +490,12 @@ counter_change() {
 cutoff_reading() {
     awk -v c="$1" -v after="$2" 'BEGIN {
         n = split(c, x, " "); for (i = 1; i <= n; i++) { split(x[i], kv, "="); d[kv[1]] = kv[2] + 0 }
-        if (after !~ /chip_tx=/)                         r = "no counters from the WiFi chip (unclear)"
+        split(after, y, " "); for (i in y) { split(y[i], kv, "="); now[kv[1]] = kv[2] }
+        if (now["bus_fc_xoff"] != "" && now["bus_fc_xoff"] + 0 > now["bus_fc_xon"] + 0)
+                                                         r = "the WiFi chip told the Pi to stop sending and never said go again (flow control stuck): the Pi'"'"'s chip side, like Raspberry Pi bug 7723"
+        else if (d["q_backlog"] > 0 && d["bus_f2txdata"] <= 0)
+                                                         r = "frames pile up in the Pi waiting for the WiFi chip: the Pi'"'"'s chip side"
+        else if (after !~ /chip_tx=/)                    r = "no counters from the WiFi chip (unclear)"
         else if (d["if_tx_packets"] <= 0)                     r = "the Pi sent nothing to its WiFi driver (unclear)"
         else if (d["chip_tx"] <= 0)                      r = "frames go to the WiFi chip but it sends nothing: the Pi'"'"'s chip side"
         else if (d["chip_txfail"] >= d["chip_tx"])       r = "the chip sends but the mesh unit acknowledges nothing: radio link"
@@ -496,6 +504,21 @@ cutoff_reading() {
         else                                             r = "frames go both ways but the router doesn'"'"'t answer: beyond the mesh unit"
         print r
     }'
+}
+# The WiFi chip's own console (what Raspberry Pi asked for in bug 7723): its debug
+# flag for 10 s, then its lines from the kernel log. Off again afterwards; a run
+# cut short is caught by the fw_debug_on check at the start of the next run.
+FWCON_FLAG=0x100000
+fw_console() {
+    local old t0
+    [ -w "$FW_DEBUG" ] || return 0
+    old=$(cat "$FW_DEBUG" 2>/dev/null); case "$old" in ''|*[!0-9]*) old=0 ;; esac
+    t0=$(date +%s); fw_debug_on=1; save_state
+    echo $(( old | FWCON_FLAG )) > "$FW_DEBUG" 2>/dev/null
+    sleep 10
+    echo "$old" > "$FW_DEBUG" 2>/dev/null; fw_debug_on=0; save_state
+    echo "--- WiFi chip console (10 s)"
+    run_limited 5 journalctl -k --since "@$t0" --no-pager -o short-precise 2>/dev/null | grep CONSOLE | tail -n 80
 }
 cutoff_snapshot() {   # cutoff_snapshot <when>
     local gw before after change
@@ -513,7 +536,10 @@ cutoff_snapshot() {   # cutoff_snapshot <when>
         echo "reading: $(cutoff_reading "$change" "$after")"
         run_limited 5 iw dev "$IFACE" link 2>/dev/null
         run_limited 5 ip neigh show dev "$IFACE" 2>/dev/null
-        run_limited 5 journalctl -k --since "-10 min" --no-pager -o short-precise 2>/dev/null | grep -i brcmf | tail -n 40
+        run_limited 5 tc -s qdisc show dev "$IFACE" 2>/dev/null
+        echo "--- driver counters"; cat "$WIFI_DEBUGFS/counters" "$WIFI_DEBUGFS/fws_stats" 2>/dev/null | tr -s ' ' | tr '\n' ';'; echo
+        fw_console
+        run_limited 5 journalctl -k --since "-10 min" --no-pager -o short-precise 2>/dev/null | grep -i brcmf | grep -v CONSOLE | tail -n 40
         run_limited 5 journalctl -u wpa_supplicant -u NetworkManager --since "-10 min" --no-pager -o short-precise 2>/dev/null | tail -n 40
     } >> "$DIAG_LOG" 2>/dev/null
     trim_log "$DIAG_LOG" 4000 2000
