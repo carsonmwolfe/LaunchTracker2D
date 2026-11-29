@@ -111,20 +111,28 @@ echo "rfkill $*" >> "$W/calls"
 EOF
 cat > "$T/bin/modprobe" <<'EOF'
 #!/bin/bash
-# Fake driver: brcmfmac_wcc holds brcmfmac, like the real kernel modules.
+# Fake driver: a vendor module (brcmfmac_wcc, or the one named in $W/addon) holds
+# brcmfmac and is listed in its holders/, like the real kernel modules.
 echo "modprobe $*" >> "$W/calls"
-M="$W/sys/module"; N="$W/sys/class/net"
+M="${W:?}/sys/module"; N="${W:?}/sys/class/net"; ADDON=$(cat "$W/addon" 2>/dev/null || echo brcmfmac_wcc)
 if [ "$1" = "-r" ]; then
-    [ -d "$M/$2" ] || { echo "modprobe: FATAL: Module $2 not found." >&2; exit 1; }
-    if [ "$2" = brcmfmac ] && [ -d "$M/brcmfmac_wcc" ]; then
-        echo "modprobe: FATAL: Module brcmfmac is in use." >&2; exit 1
+    m="${2:?}"
+    [ -d "$M/$m" ] || { echo "modprobe: FATAL: Module $m not found." >&2; exit 1; }
+    if [ "$m" = brcmfmac ]; then
+        for a in $(ls "$M/brcmfmac/holders" 2>/dev/null); do
+            [ -d "$M/$a" ] && { echo "modprobe: FATAL: Module brcmfmac is in use." >&2; exit 1; }
+        done
+        rm -r "${M:?}/brcmfmac"; rmdir "${N:?}/wlan0" 2>/dev/null || rm -r "${N:?}/wlan0" 2>/dev/null
+        exit 0
     fi
-    rmdir "$M/$2"; [ "$2" = brcmfmac ] && rm -rf "$N/wlan0"
+    [ -f "$W/addon_stuck" ] && { echo "modprobe: FATAL: Module $m is in use." >&2; exit 1; }
+    rmdir "${M:?}/$m"; rm -f "${M:?}/brcmfmac/holders/$m"
     exit 0
 fi
 mkdir -p "$M/$1"
+case "$1" in brcmfmac_*) mkdir -p "$M/brcmfmac/holders"; touch "$M/brcmfmac/holders/$1" ;; esac
 if [ "$1" = brcmfmac ]; then
-    [ -f "$W/no_addon_autoload" ] || mkdir -p "$M/brcmfmac_wcc"
+    [ -f "$W/no_addon_autoload" ] || { mkdir -p "$M/$ADDON" "$M/brcmfmac/holders"; touch "$M/brcmfmac/holders/$ADDON"; }
     [ -f "$W/chip_dead" ] || mkdir -p "$N/wlan0"
     [ -f "$W/fixed_by_chip_reset" ] && for d in "$W"/profiles/*/; do echo 0 > "$W/up_rc_$(basename "$d")"; done
     [ -f "$W/cutoff_fixed_by_chip_reset" ] && rm -f "$W/gw_down" "$W/net_down" "$W/arp_down" && echo REACHABLE > "$W/neigh"
@@ -144,7 +152,7 @@ echo "ip $*" >> "$W/calls"
 case "$*" in
   "-4 route show default dev wlan0") cat "$W/route" 2>/dev/null ;;
   "neigh flush to "*) [ -f "$W/arp_down" ] && echo FAILED > "$W/neigh" ;;
-  "neigh show to "*) [ -s "$W/neigh" ] && echo "192.168.1.1 dev wlan0 lladdr 02:00:00:00:00:01 $(cat "$W/neigh")" ;;
+  "neigh show to "*|"neigh show dev wlan0") [ -s "$W/neigh" ] && echo "192.168.1.1 dev wlan0 lladdr 02:00:00:00:00:01 $(cat "$W/neigh")" ;;
   *) echo "UNHANDLED ip $*" >> "$W/calls"; exit 99 ;;
 esac
 exit 0
@@ -153,9 +161,34 @@ EOF
 cat > "$T/bin/ping" <<'EOF'
 #!/bin/bash
 echo "ping $*" >> "$W/calls"
+# $W/scenario: what each ping does to the counters while cut off
+bump() { echo $(( $(cat "$1") + 1 )) > "$1"; }
+if [ -f "$W/scenario" ] && [ "${!#}" != 1.1.1.1 ]; then
+    S="$W/sys/class/net/wlan0/statistics"; bump "$S/tx_packets"
+    case "$(cat "$W/scenario")" in
+      chip_stuck) ;;
+      ap_noack)   bump "$W/chip_tx"; bump "$W/chip_txfail" ;;
+      ap_silent)  bump "$W/chip_tx" ;;
+      rx_stuck)   bump "$W/chip_tx"; bump "$W/chip_rx" ;;
+      beyond)     bump "$W/chip_tx"; bump "$W/chip_rx"; bump "$S/rx_packets" ;;
+    esac
+fi
 case "${!#}" in
   1.1.1.1) [ ! -f "$W/net_down" ] ;;
   *)       [ ! -f "$W/gw_down" ] ;;
+esac
+EOF
+# iw: the chip's counters for its link to the access point, from $W/chip_* (none if unset)
+cat > "$T/bin/iw" <<'EOF'
+#!/bin/bash
+echo "iw $*" >> "$W/calls"
+case "$*" in
+  "dev wlan0 station dump")
+      [ -f "$W/chip_tx" ] || exit 0
+      printf 'Station 02:00:00:00:00:aa (on wlan0)\n\tinactive time:\t%s ms\n\trx packets:\t%s\n\ttx packets:\t%s\n\ttx failed:\t%s\n\tsignal:  \t-29 dBm\n\tauthorized:\tyes\n' \
+          "$(cat "$W/chip_idle" 2>/dev/null || echo 0)" "$(cat "$W/chip_rx")" "$(cat "$W/chip_tx")" "$(cat "$W/chip_txfail")" ;;
+  "dev wlan0 link") echo "Connected to 02:00:00:00:00:aa (on wlan0)" ;;
+  *) echo "UNHANDLED iw $*" >> "$W/calls"; exit 99 ;;
 esac
 EOF
 cat > "$T/bin/reboot-fake" <<'EOF'
@@ -176,7 +209,8 @@ new_world() {   # fresh simulated unit: NM up, wlan0 in state $1
     mkdir -p "$W/profiles"; : > "$W/calls"
     touch "$W/nm_running"; echo "${1:-connected}" > "$W/state"; : > "$W/visible"; echo enabled > "$W/radio"
     echo yes > "$W/dev_autoconnect"
-    mkdir -p "$W/sys/module/brcmfmac" "$W/sys/module/brcmfmac_wcc" "$W/sys/module/brcmutil" "$W/sys/class/net/wlan0"
+    mkdir -p "$W/sys/module/brcmfmac/holders" "$W/sys/module/brcmfmac_wcc" "$W/sys/module/brcmutil" "$W/sys/class/net/wlan0"
+    touch "$W/sys/module/brcmfmac/holders/brcmfmac_wcc"
     export WATCHDOG_STATE="$W/wd.state" WATCHDOG_LOCK="$W/wd.lock" WATCHDOG_LOG="$W/wd.log"
     export WATCHDOG_SYS_MODULE="$W/sys/module" WATCHDOG_SYS_NET="$W/sys/class/net"
     # Never the real driver: no debug parameter unless a test creates this file
@@ -184,6 +218,18 @@ new_world() {   # fresh simulated unit: NM up, wlan0 in state $1
     # The router and internet answer; restarts are recorded, never real
     echo "default via 192.168.1.1 dev wlan0 proto dhcp metric 600" > "$W/route"; echo REACHABLE > "$W/neigh"
     export WATCHDOG_REBOOT_STAMP="$W/last_restart" WATCHDOG_REBOOT_CMD="$T/bin/reboot-fake"
+    export WATCHDOG_DEBUGFS="$W/debugfs"
+}
+chip_world() {  # chip_world <scenario>: counters the snapshot can read, and what pings do to them
+    local S="$W/sys/class/net/wlan0/statistics"; mkdir -p "$S" "$W/debugfs"
+    echo 1000 > "$S/tx_packets"; echo 2000 > "$S/rx_packets"; for f in tx_dropped rx_dropped tx_errors; do echo 0 > "$S/$f"; done
+    echo 100 > "$W/chip_tx"; echo 200 > "$W/chip_rx"; echo 0 > "$W/chip_txfail"
+    printf 'intrcount:    5043\nfcqueued:     4870\ntx_sderrs:    0\nfc_xoff:      0\n' > "$W/debugfs/counters"
+    echo "$1" > "$W/scenario"
+}
+use_addon() {   # use_addon <module>: this vendor module holds brcmfmac instead of brcmfmac_wcc
+    rmdir "${W:?}/sys/module/brcmfmac_wcc"; rm -f "${W:?}/sys/module/brcmfmac/holders/brcmfmac_wcc"
+    mkdir -p "$W/sys/module/$1"; touch "$W/sys/module/brcmfmac/holders/$1"; echo "$1" > "$W/addon"
 }
 cut_off() {     # connected on "HomeNet 2.4", but nothing gets through, not even ARP
     echo u24 > "$W/active_uuid"; touch "$W/gw_down" "$W/net_down" "$W/arp_down"; echo FAILED > "$W/neigh"
@@ -688,6 +734,51 @@ check "no flush, reconnect, reset, restart or state" "$(count 'neigh flush')|$(c
 check "prints the reconnect it would do" "$(grep -c 'would reconnect "HomeNet 2.4"' "$W/out")" "1"
 cut_since 1300 9; run --dry-run
 check "prints the restart it would do" "$(grep -c 'would restart the Pi' "$W/out")|$(restarts)" "1|0"
+
+echo "58. kernel 6.18 (brcmfmac_cyw on top of brcmfmac) -> chip reset unloads it first"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; use_addon brcmfmac_cyw
+printf 'failed_kicks=5\noffline_runs=5\n' > "$WATCHDOG_STATE"; run
+check "cyw, then brcmfmac, then reload" "$(grep -E '^modprobe' "$W/calls" | tr '\n' '|')" "modprobe -r brcmfmac_cyw|modprobe -r brcmfmac|modprobe brcmfmac|"
+check "no 'could not unload', chip back" "$(grep -c 'could not unload' "$WATCHDOG_LOG")/$(grep -c 'WiFi chip is back' "$WATCHDOG_LOG")" "0/1"
+check "cyw loaded again" "$([ -d "$W/sys/module/brcmfmac_cyw" ] && echo yes)" "yes"
+
+echo "59. a vendor module only the kernel's holders list names -> unloaded too"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; use_addon brcmfmac_new; touch "$W/no_addon_autoload"
+printf 'failed_kicks=5\noffline_runs=5\n' > "$WATCHDOG_STATE"; run
+check "brcmfmac_new, then brcmfmac, then both back" "$(grep -E '^modprobe' "$W/calls" | tr '\n' '|')" "modprobe -r brcmfmac_new|modprobe -r brcmfmac|modprobe brcmfmac|modprobe brcmfmac_new|"
+
+echo "60. driver won't unload -> says the chip was NOT reset (2026-11-28 on a 6.18 unit)"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; touch "$W/addon_stuck"
+printf 'failed_kicks=5\noffline_runs=5\n' > "$WATCHDOG_STATE"; run
+check "says so, names what holds it" "$(grep -c 'chip was NOT reset (holders: brcmfmac_wcc' "$WATCHDOG_LOG")" "1"
+
+echo "61. cut off: counters saved when noticed and before reconnecting, with a reading"
+for sc in "chip_stuck|it sends nothing: the Pi's chip side" "ap_noack|acknowledges nothing: radio link" \
+          "ap_silent|nothing comes back: the mesh unit's side" "rx_stuck|passes none to the Pi: the Pi's chip side" \
+          "beyond|beyond the mesh unit"; do
+    name=${sc%%|*}; want=${sc#*|}
+    new_world connected; field_networks; cut_off; chip_world "$name"; run
+    check "$name: reading in the log" "$(grep -c -- "$want" "$WATCHDOG_LOG")" "1"
+done
+check "  snapshot saved with the change" "$(grep -c '^=== .* cut off (just noticed)' "$W/wd_diag.log")/$(grep -c '^change: if_tx_packets=+1 ' "$W/wd_diag.log")" "1/1"
+run; run
+check "  second snapshot right before the reconnect" "$(grep -c '^=== .* cut off (before reconnecting)' "$W/wd_diag.log")" "1"
+run; run; run; run
+check "  no more snapshots after that" "$(grep -c '^=== ' "$W/wd_diag.log")" "2"
+
+echo "62. no counters from the chip -> says it can't tell"
+new_world connected; field_networks; cut_off; run
+check "unclear" "$(grep -c 'no counters from the WiFi chip' "$WATCHDOG_LOG")" "1"
+
+echo "63. after each step: says whether it fixed it"
+new_world connected; field_networks; cut_off; up_ok u24; touch "$W/fixed_by_reconnect"; run; run; run
+check "reconnect fixed it" "$(grep -c 'the network answers again: reconnecting fixed it' "$WATCHDOG_LOG")" "1"
+new_world connected; field_networks; cut_off; up_ok u24; run; run; run
+check "reconnect didn't" "$(grep -c 'still no answer after reconnecting' "$WATCHDOG_LOG")" "1"
+run; run; run
+check "chip reset didn't" "$(grep -c 'still no answer after the chip reset' "$WATCHDOG_LOG")" "1"
+new_world connected; field_networks; cut_off; touch "$W/cutoff_fixed_by_chip_reset"; cut_since 700 5; run
+check "chip reset fixed it" "$(grep -c 'the network answers again: the chip reset fixed it' "$WATCHDOG_LOG")" "1"
 
 echo "45. nmcli calls the fake didn't understand (would mean a wrong command)"
 grep -h "UNHANDLED" "$T"/w*/calls 2>/dev/null | sort -u

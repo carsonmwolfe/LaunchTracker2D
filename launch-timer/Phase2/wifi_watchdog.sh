@@ -94,10 +94,13 @@ FW_ALT="${WATCHDOG_FW_ALT:-cyfmac43455-sdio.bin}"
 FW_SWAP_AFTER_SECS=3600   # offline this long, network in range, every attempt failing
 FW_SWAP_MIN_GAP=10800     # seconds between firmware switches
 DIAG_MIN_GAP=1800         # seconds between saved driver logs
-# The Pi 3B+ WiFi driver. brcmfmac_wcc sits on top of brcmfmac, so it must be
-# unloaded first; loading brcmfmac normally brings brcmfmac_wcc back by itself.
+# The Pi 3B+ WiFi driver. A vendor module sits on top of brcmfmac and must be
+# unloaded first; loading brcmfmac normally brings it back by itself. Which one
+# depends on the kernel: brcmfmac_wcc on 6.12, brcmfmac_cyw on 6.18 (it goes by
+# the firmware's "CY" tag). With only _wcc known, a 6.18 unit couldn't reset
+# its chip (2026-11-28: "could not unload brcmfmac").
 CHIP_DRIVER=brcmfmac
-CHIP_DRIVER_ADDON=brcmfmac_wcc
+CHIP_DRIVER_ADDONS="brcmfmac_wcc brcmfmac_cyw brcmfmac_bca"
 # Connected but cut off (see the top)
 CUTOFF_RECONNECT_AFTER=3      # cut-off runs before reconnecting
 CUTOFF_CHIP_RESET_AFTER=6     # cut-off runs before resetting the WiFi chip
@@ -105,6 +108,7 @@ CUTOFF_REBOOT_AFTER_SECS=1200 # cut off this long -> restart the Pi
 CUTOFF_REBOOT_MIN_GAP=21600   # seconds between such restarts
 REBOOT_STAMP="${WATCHDOG_REBOOT_STAMP:-/home/pi/wifi_watchdog.last_restart}"  # SD card: outlives the restart
 REBOOT_CMD="${WATCHDOG_REBOOT_CMD:-systemctl reboot}"
+WIFI_DEBUGFS="${WATCHDOG_DEBUGFS:-/sys/kernel/debug/ieee80211/phy0}"   # brcmfmac's bus counters
 
 DRY_RUN=0; kick_tried=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
@@ -355,23 +359,37 @@ radio_cycle() {
 # Reload the WiFi driver, which reloads the chip's firmware: the part of a
 # restart that clears a chip stuck able to scan but not connect. Then restart
 # NetworkManager, which also clears its "wrong password" blocks.
+# The vendor modules loaded on top of brcmfmac: whatever the kernel lists as
+# holding it, plus any known one that's loaded.
+chip_addons() {
+    local m seen=" "
+    for m in $(ls "$SYS_MODULE/$CHIP_DRIVER/holders" 2>/dev/null) $CHIP_DRIVER_ADDONS; do
+        case "$seen" in *" $m "*) continue ;; esac
+        case "$m" in *[!a-z0-9_]*) continue ;; esac
+        [ -d "$SYS_MODULE/$m" ] || continue
+        echo "$m"; seen="$seen$m "
+    done
+}
+
 chip_reset() {
-    local had_addon=0 i=0
+    local addons m i=0
     log "resetting the WiFi chip ($1)"
     last_chip_reset=$(date +%s)
     save_state   # before the long part, so a run cut short still counts toward the limit
     [ "$DRY_RUN" -eq 1 ] && return
-    [ -d "$SYS_MODULE/$CHIP_DRIVER_ADDON" ] && had_addon=1
-    for m in "$CHIP_DRIVER_ADDON" "$CHIP_DRIVER"; do
+    addons=$(chip_addons)
+    for m in $addons "$CHIP_DRIVER"; do
         [ -d "$SYS_MODULE/$m" ] || continue
         run_limited 30 modprobe -r "$m" || log "  could not unload $m"
     done
+    # Still loaded: the chip keeps running as it was, so this is only an NM restart.
+    [ -d "$SYS_MODULE/$CHIP_DRIVER" ] && log "  the WiFi driver is still loaded, so the chip was NOT reset (holders: $(ls "$SYS_MODULE/$CHIP_DRIVER/holders" 2>/dev/null | tr '\n' ' '))"
     sleep 3
     run_limited 30 modprobe "$CHIP_DRIVER" || log "  could not load $CHIP_DRIVER"
     sleep 2
-    if [ "$had_addon" -eq 1 ] && [ ! -d "$SYS_MODULE/$CHIP_DRIVER_ADDON" ]; then
-        run_limited 30 modprobe "$CHIP_DRIVER_ADDON" || log "  could not load $CHIP_DRIVER_ADDON"
-    fi
+    for m in $addons; do
+        [ -d "$SYS_MODULE/$m" ] || run_limited 30 modprobe "$m" || log "  could not load $m"
+    done
     while [ ! -e "$SYS_NET/$IFACE" ] && [ "$i" -lt 30 ]; do sleep 1; i=$((i + 1)); done
     if [ -e "$SYS_NET/$IFACE" ]; then
         log "  WiFi chip is back"
@@ -434,6 +452,84 @@ link_ok() {
     return 1
 }
 
+# Which side stopped? Counters before and after 5 pings to the router (each one
+# sends an ARP request while the router's address is unknown):
+#   if_*    the kernel's count of frames handed to / received from the WiFi driver
+#   bus_*   frames between the Pi and the WiFi chip (brcmfmac's SDIO counters)
+#   chip_*  the chip's own count for its link to the access point (station dump)
+cutoff_counters() {
+    local f s="$SYS_NET/$IFACE/statistics"
+    for f in tx_packets rx_packets tx_dropped rx_dropped tx_errors; do
+        printf 'if_%s=%s ' "$f" "$(cat "$s/$f" 2>/dev/null || echo ?)"
+    done
+    awk -F: '$1 ~ /^(fcqueued|tx_sderrs|rxc_errors|fc_xoff|fc_xon|f2rxdata|intrcount)$/ {
+        gsub(/[^0-9]/, "", $2); printf "bus_%s=%s ", $1, $2 }' "$WIFI_DEBUGFS/counters" 2>/dev/null
+    run_limited 5 iw dev "$IFACE" station dump 2>/dev/null | awk -F: '
+        { v = $2; gsub(/^[ \t]+|[ \t]+$/, "", v) }
+        $1 ~ /tx packets/    { printf "chip_tx=%d ", v }
+        $1 ~ /rx packets/    { printf "chip_rx=%d ", v }
+        $1 ~ /tx retries/    { printf "chip_retries=%d ", v }
+        $1 ~ /tx failed/     { printf "chip_txfail=%d ", v }
+        $1 ~ /beacon loss/   { printf "chip_bloss=%d ", v }
+        $1 ~ /inactive time/ { printf "chip_idle_ms=%d ", v }'
+}
+# "k=+n ..." for the counters that changed between two cutoff_counters lines.
+counter_change() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        n = split(a, x, " "); for (i = 1; i <= n; i++) { split(x[i], kv, "="); old[kv[1]] = kv[2] }
+        n = split(b, y, " ")
+        for (i = 1; i <= n; i++) { split(y[i], kv, "="); k = kv[1]
+            if (k ~ /idle_ms/ || !(k in old) || kv[2] !~ /^[0-9]+$/ || old[k] !~ /^[0-9]+$/) continue
+            d = kv[2] - old[k]; if (d != 0) printf "%s=%+d ", k, d }
+    }'
+}
+# A one-line reading of the change (cutoff_reading <change> <counters after>).
+cutoff_reading() {
+    awk -v c="$1" -v after="$2" 'BEGIN {
+        n = split(c, x, " "); for (i = 1; i <= n; i++) { split(x[i], kv, "="); d[kv[1]] = kv[2] + 0 }
+        if (after !~ /chip_tx=/)                         r = "no counters from the WiFi chip (unclear)"
+        else if (d["if_tx_packets"] <= 0)                     r = "the Pi sent nothing to its WiFi driver (unclear)"
+        else if (d["chip_tx"] <= 0)                      r = "frames go to the WiFi chip but it sends nothing: the Pi'"'"'s chip side"
+        else if (d["chip_txfail"] >= d["chip_tx"])       r = "the chip sends but the mesh unit acknowledges nothing: radio link"
+        else if (d["chip_rx"] <= 0)                      r = "the chip sends and the mesh unit acknowledges, but nothing comes back: the mesh unit'"'"'s side (or a key mismatch)"
+        else if (d["if_rx_packets"] <= 0)                r = "the chip receives frames but passes none to the Pi: the Pi'"'"'s chip side"
+        else                                             r = "frames go both ways but the router doesn'"'"'t answer: beyond the mesh unit"
+        print r
+    }'
+}
+cutoff_snapshot() {   # cutoff_snapshot <when>
+    local gw before after change
+    [ "$DRY_RUN" -eq 1 ] && return
+    gw=$(run_limited 5 ip -4 route show default dev "$IFACE" 2>/dev/null | awk '$1 == "default" { print $3; exit }')
+    before=$(cutoff_counters)
+    run_limited 8 ping -c 5 -i 0.5 -W 1 -q "${gw:-1.1.1.1}" >/dev/null 2>&1
+    after=$(cutoff_counters)
+    change=$(counter_change "$before" "$after")
+    {
+        echo "=== $(date '+%Y-%m-%d %H:%M:%S') cut off ($1): 5 pings to ${gw:-1.1.1.1}"
+        echo "before: $before"
+        echo "after:  $after"
+        echo "change: $change"
+        echo "reading: $(cutoff_reading "$change" "$after")"
+        run_limited 5 iw dev "$IFACE" link 2>/dev/null
+        run_limited 5 ip neigh show dev "$IFACE" 2>/dev/null
+        run_limited 5 journalctl -k --since "-10 min" --no-pager -o short-precise 2>/dev/null | grep -i brcmf | tail -n 40
+        run_limited 5 journalctl -u wpa_supplicant -u NetworkManager --since "-10 min" --no-pager -o short-precise 2>/dev/null | tail -n 40
+    } >> "$DIAG_LOG" 2>/dev/null
+    trim_log "$DIAG_LOG" 4000 2000
+    log "  WiFi counters saved to $DIAG_LOG: $(cutoff_reading "$change" "$after")"
+}
+
+# After a step: wait for WiFi to show connected again, then see if traffic passes.
+cutoff_recheck() {   # cutoff_recheck <step>
+    local i=0
+    [ "$DRY_RUN" -eq 1 ] && return
+    while [ "$i" -lt 9 ] && [ "$(iface_state)" != connected ]; do sleep 5; i=$((i + 1)); done
+    sleep 5
+    if link_ok; then log "  the network answers again: $1 fixed it"
+    else log "  still no answer after $1"; fi
+}
+
 cutoff_reconnect() {
     local uuid name out
     uuid=$(run_limited 10 nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null \
@@ -444,9 +540,11 @@ cutoff_reconnect() {
     fi
     name=$(prop "$uuid" connection.id)
     if [ "$DRY_RUN" -eq 1 ]; then log "would reconnect \"$name\""; return; fi
+    cutoff_snapshot "before reconnecting"
     log "cut off for $1 min: reconnecting \"$name\""
     if out=$(run_limited 60 nmcli --wait 45 connection up uuid "$uuid" 2>&1); then
         log "  reconnected"
+        cutoff_recheck "reconnecting"
     else
         log "  failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-160)"
     fi
@@ -485,11 +583,15 @@ check_cutoff() {
     cutoff_runs=$((cutoff_runs + 1))
     [ "$cutoff_since" -eq 0 ] && cutoff_since=$now
     local mins=$(( (now - cutoff_since) / 60 ))
-    [ "$cutoff_runs" -eq 1 ] && log "connected, but the router doesn't answer"
+    if [ "$cutoff_runs" -eq 1 ]; then
+        log "connected, but the router doesn't answer"
+        cutoff_snapshot "just noticed"
+    fi
     if [ $(( now - cutoff_since )) -ge "$CUTOFF_REBOOT_AFTER_SECS" ]; then
         cutoff_restart "$mins"
     elif [ "$cutoff_runs" -ge "$CUTOFF_CHIP_RESET_AFTER" ] && due "$last_chip_reset" "$CHIP_RESET_MIN_GAP"; then
         chip_reset "connected but cut off for $mins min"
+        cutoff_recheck "the chip reset"
     elif [ "$cutoff_runs" -eq "$CUTOFF_RECONNECT_AFTER" ] || [ "$DRY_RUN" -eq 1 ]; then
         cutoff_reconnect "$mins"
     fi
