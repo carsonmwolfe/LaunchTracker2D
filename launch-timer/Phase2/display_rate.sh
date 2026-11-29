@@ -141,6 +141,14 @@ if [[ "$CHAN" =~ ^[0-9]+$ ]]; then
         echo "$CHAN $OLD" > "$KEEP"
         exit 0
     fi
+    # Cut off on 5 GHz: not the screen's doing (it only reaches 2.4 GHz), so another
+    # rate can't help; wifi_watchdog.sh deals with it. (On 2026-11-28 a unit cut off
+    # on channel 36 switched rates every few minutes for an hour and a half.)
+    if [ "$CHAN" -gt 14 ]; then
+        rm -f "$TROUBLE"
+        [ "$HZ" -eq 60 ] || recent_change || setrate 60 table "connected on 5 GHz (channel $CHAN)"
+        exit 0
+    fi
     TARGET="$CHAN"; WHY="connected network on channel $CHAN doesn't answer"
 fi
 

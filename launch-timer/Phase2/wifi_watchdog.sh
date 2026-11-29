@@ -44,7 +44,17 @@
 #   attempt failing)               stays, so whichever connects is kept (<= 1 per 3 hours)
 #   at most every 30 minutes       save the driver's reason for one connect attempt
 #                                  to /home/pi/wifi_diag.log
-# It never touches a working connection and never reboots.
+#
+# And while WiFi shows connected but nothing gets through, not even to the router.
+# On 2026-11-28 a field unit sat like that for 90 minutes ("No route to host" to
+# everything) until someone restarted it; none of the steps above ran, since they
+# wait for a disconnect. A router that ignores ping still answers ARP, and an
+# internet outage leaves the router answering, so neither counts as cut off.
+#   cut off ~5 min (3 runs)        reconnect the network in use
+#   cut off ~11 min (6 runs)       reset the WiFi chip (<= 1 per hour, shared with above)
+#   cut off 20 min                 restart the Pi (<= 1 per 6 hours; what fixed it then)
+# Apart from that restart it never reboots, and it never touches a connection
+# that's passing traffic.
 #
 #   --dry-run   print the state and what it would do; change nothing
 
@@ -88,6 +98,13 @@ DIAG_MIN_GAP=1800         # seconds between saved driver logs
 # unloaded first; loading brcmfmac normally brings brcmfmac_wcc back by itself.
 CHIP_DRIVER=brcmfmac
 CHIP_DRIVER_ADDON=brcmfmac_wcc
+# Connected but cut off (see the top)
+CUTOFF_RECONNECT_AFTER=3      # cut-off runs before reconnecting
+CUTOFF_CHIP_RESET_AFTER=6     # cut-off runs before resetting the WiFi chip
+CUTOFF_REBOOT_AFTER_SECS=1200 # cut off this long -> restart the Pi
+CUTOFF_REBOOT_MIN_GAP=21600   # seconds between such restarts
+REBOOT_STAMP="${WATCHDOG_REBOOT_STAMP:-/home/pi/wifi_watchdog.last_restart}"  # SD card: outlives the restart
+REBOOT_CMD="${WATCHDOG_REBOOT_CMD:-systemctl reboot}"
 
 DRY_RUN=0; kick_tried=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
@@ -116,7 +133,7 @@ run_limited() {
 unescape() { sed -e 's/\\:/:/g' -e 's/\\\\/\\/g'; }
 
 # ── State (key=value lines; parsed, never sourced, so a corrupt file can't run code)
-STATE_KEYS="offline_runs failed_kicks connecting_runs unavailable_runs offline_since last_radio_cycle last_chip_reset break_until breaks last_diag fw_debug_on last_fw_swap"
+STATE_KEYS="offline_runs failed_kicks connecting_runs unavailable_runs offline_since last_radio_cycle last_chip_reset break_until breaks last_diag fw_debug_on last_fw_swap cutoff_runs cutoff_since"
 for k in $STATE_KEYS; do eval "$k=0"; done
 load_state() {
     [ -f "$STATE_FILE" ] || return
@@ -400,6 +417,84 @@ try_firmware() {
 }
 fw_label() { basename "$1" | sed -E 's/^.*-([a-z]+)\.bin$/\1/'; }
 
+# Is the connected network passing traffic? Yes if the router answers ping, or the
+# internet does, or (a router that ignores ping) the router answers a fresh ARP
+# request. No default route over WiFi: nothing to test, counts as yes.
+link_ok() {
+    local gw nb
+    gw=$(run_limited 5 ip -4 route show default dev "$IFACE" 2>/dev/null | awk '$1 == "default" { print $3; exit }')
+    [ -n "$gw" ] || return 0
+    run_limited 8 ping -c 2 -W 2 -q "$gw" >/dev/null 2>&1 && return 0
+    run_limited 8 ping -c 1 -W 3 -q 1.1.1.1 >/dev/null 2>&1 && return 0
+    # Forget the router's address and ask again: the reply (or none) decides.
+    [ "$DRY_RUN" -eq 0 ] && run_limited 5 ip neigh flush to "$gw" dev "$IFACE" >/dev/null 2>&1
+    run_limited 8 ping -c 3 -i 1 -W 1 -q "$gw" >/dev/null 2>&1
+    nb=$(run_limited 5 ip neigh show to "$gw" dev "$IFACE" 2>/dev/null)
+    case "$nb" in *REACHABLE*|*STALE*|*DELAY*|*PROBE*) return 0 ;; esac
+    return 1
+}
+
+cutoff_reconnect() {
+    local uuid name out
+    uuid=$(run_limited 10 nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null \
+        | awk -F: -v d="$IFACE" '$2 == d { print $1; exit }')
+    if [ -z "$uuid" ]; then
+        log "  can't tell which network is in use: no reconnect"
+        return
+    fi
+    name=$(prop "$uuid" connection.id)
+    if [ "$DRY_RUN" -eq 1 ]; then log "would reconnect \"$name\""; return; fi
+    log "cut off for $1 min: reconnecting \"$name\""
+    if out=$(run_limited 60 nmcli --wait 45 connection up uuid "$uuid" 2>&1); then
+        log "  reconnected"
+    else
+        log "  failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-160)"
+    fi
+}
+
+cutoff_restart() {
+    local last
+    last=$(cat "$REBOOT_STAMP" 2>/dev/null)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    if ! due "$last" "$CUTOFF_REBOOT_MIN_GAP"; then
+        # once every ~30 min, not every run
+        [ $(( cutoff_runs % 15 )) -eq 0 ] && log "still cut off after $1 min; restarted for this $(( (now - last) / 60 )) min ago, so not again yet"
+        return
+    fi
+    if pgrep -f update.sh >/dev/null 2>&1; then
+        log "still cut off after $1 min; an update is running, so the restart waits for the next run"
+        return
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then log "would restart the Pi"; return; fi
+    log "still cut off after $1 min (reconnecting and resetting the chip didn't help): restarting the Pi"
+    echo "$now" > "$REBOOT_STAMP" 2>/dev/null
+    cutoff_runs=0; cutoff_since=0
+    save_state
+    sync
+    $REBOOT_CMD
+}
+
+# Connected: is anything getting through? If not, the steps at the top, in order.
+check_cutoff() {
+    if link_ok; then
+        [ "$cutoff_since" -gt 0 ] && log "the network answers again (was cut off ~$(( (now - cutoff_since) / 60 )) min)"
+        [ "$DRY_RUN" -eq 1 ] && log "the network answers"
+        cutoff_runs=0; cutoff_since=0
+        return
+    fi
+    cutoff_runs=$((cutoff_runs + 1))
+    [ "$cutoff_since" -eq 0 ] && cutoff_since=$now
+    local mins=$(( (now - cutoff_since) / 60 ))
+    [ "$cutoff_runs" -eq 1 ] && log "connected, but the router doesn't answer"
+    if [ $(( now - cutoff_since )) -ge "$CUTOFF_REBOOT_AFTER_SECS" ]; then
+        cutoff_restart "$mins"
+    elif [ "$cutoff_runs" -ge "$CUTOFF_CHIP_RESET_AFTER" ] && due "$last_chip_reset" "$CHIP_RESET_MIN_GAP"; then
+        chip_reset "connected but cut off for $mins min"
+    elif [ "$cutoff_runs" -eq "$CUTOFF_RECONNECT_AFTER" ] || [ "$DRY_RUN" -eq 1 ]; then
+        cutoff_reconnect "$mins"
+    fi
+}
+
 # ── Main ────────────────────────────────────────────────────────────────────────
 if [ "$DRY_RUN" -eq 0 ]; then
     exec 9>"$LOCK_FILE" || exit 0
@@ -449,9 +544,10 @@ case "$state" in
         if [ "$break_until" -gt 0 ] || [ "$breaks" -gt 0 ]; then end_break; fi
         offline_runs=0; failed_kicks=0; connecting_runs=0; unavailable_runs=0; offline_since=0; breaks=0
         if [ "$DRY_RUN" -eq 1 ]; then
-            log "connected — nothing to do. If it went offline, it would try:"
+            log "connected. If it went offline, it would try:"
             kick
         fi
+        check_cutoff
         ;;
     connecting)
         connecting_runs=$((connecting_runs + 1)); unavailable_runs=0
