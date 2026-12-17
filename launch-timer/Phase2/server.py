@@ -944,6 +944,9 @@ threading.Thread(target=_auto_brightness, daemon=True).start()
 @app.route('/')
 def index():
     if not os.path.exists(SETTINGS_FILE):
+        # First start: show settings once. Save the defaults now, or BACK (which comes
+        # here) redirects to settings again forever when no setting was changed.
+        _save_settings(_load_settings())
         return redirect('/settings?setup=1')
     return send_from_directory(os.path.join(BASE_DIR, 'static'), 'index.html')
 
