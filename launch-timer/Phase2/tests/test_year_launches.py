@@ -20,7 +20,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 PHASE2 = HERE.parent
 
 _src = (PHASE2 / 'server.py').read_text()
-_want = {'_this_year', '_fetch_year_launches', '_refresh_all', 'api_data', 'api_launches_year'}
+_want = {'_this_year', '_slim_year', '_fetch_year_launches', '_refresh_all', 'api_data', 'api_launches_year'}
 _nodes = []
 for n in ast.parse(_src).body:
     if isinstance(n, ast.FunctionDef) and n.name in _want:

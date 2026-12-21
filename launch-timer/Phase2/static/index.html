@@ -282,10 +282,15 @@
 <script>
   const _frame = document.getElementById('page-frame');
 
+  let _unloadTimer = null;
+
   function showPage(url) {
+    clearTimeout(_unloadTimer);
     const currentHref = _frame.contentWindow?.location?.href;
     if (currentHref !== location.origin + url) {
       _frame.src = url;
+    } else if (_frame.style.display === 'none') {
+      _frame.contentWindow.location.reload();  // reopening a closed page: show fresh data, not the old copy
     }
     _frame.style.display = 'block';
     history.pushState({ page: url }, '', url);
@@ -294,6 +299,13 @@
   function hidePage() {
     _frame.style.display = 'none';
     history.pushState({ page: '/' }, '', '/');
+    // Unload the closed page so its timers stop and its memory is freed (and the next open is fresh).
+    // Wait 2 s first so a settings save made just before BACK can finish. replace() adds no history entry.
+    clearTimeout(_unloadTimer);
+    _unloadTimer = setTimeout(() => {
+      if (_frame.style.display !== 'none') return;
+      try { _frame.contentWindow.location.replace('about:blank'); } catch (e) { _frame.src = 'about:blank'; }
+    }, 2000);
   }
 
   // Back button / popstate

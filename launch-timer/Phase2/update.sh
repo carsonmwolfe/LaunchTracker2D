@@ -5,25 +5,159 @@
 # Cron setup (crontab -e on Pi):
 #   0 * * * * /home/pi/Desktop/LaunchTracker2D/launch-timer/Phase2/update.sh >> /home/pi/update.log 2>&1
 
-REPO_DIR="/home/pi/Desktop/LaunchTracker2D"
+# RT_HOME / RT_REPO / RT_PORT / RT_TMP are only for tests/test_update.sh, which runs this in a sandbox.
+RT_HOME="${RT_HOME:-/home/pi}"
+RT_TMP="${RT_TMP:-/tmp}"
+REPO_DIR="${RT_REPO:-$RT_HOME/Desktop/LaunchTracker2D}"
+PORT="${RT_PORT:-5001}"
 # Phase4 is the branch every Pi 3B+ runs. Override per unit by writing a branch
 # name to /home/pi/.rangetrack_branch (the relay's set_branch command does that).
 BRANCH="Phase4"
-if [ -f /home/pi/.rangetrack_branch ]; then
-    BRANCH=$(cat /home/pi/.rangetrack_branch | tr -d '[:space:]')
+if [ -f "$RT_HOME/.rangetrack_branch" ]; then
+    BRANCH=$(tr -d '[:space:]' < "$RT_HOME/.rangetrack_branch")
 fi
 LOG_PREFIX="[$(date '+%Y-%m-%d %H:%M:%S')]"
-UPDATE_LOG="/home/pi/.rangetrack_updates.json"
-LOCK_FILE="/tmp/rangetrack_update.lock"
+UPDATE_LOG="$RT_HOME/.rangetrack_updates.json"
+PENDING="$RT_HOME/.rangetrack_update_pending"     # "<from> <to>" while a new version is unproven
+BAD_LIST="$RT_HOME/.rangetrack_bad_versions"      # versions that failed their health check
+STATUS_FILE="$RT_HOME/.rangetrack_update_status"  # last result, for the watchdog / relay
 
 # ── Lock — prevent supervisor and cron colliding ───────────────────────────────
-if [ -e "$LOCK_FILE" ]; then
-    echo "$LOG_PREFIX Already running (lock exists) — skipping"
+# flock is let go by the kernel when this script ends, however it ends. (The old lock
+# file outlived a killed run and blocked every update until the next reboot.)
+exec 9> "$RT_TMP/rangetrack_update.lock"
+if ! flock -n 9; then
+    echo "$LOG_PREFIX Already running — skipping"
     exit 0
 fi
-trap 'rm -f "$LOCK_FILE"' EXIT
-touch "$LOCK_FILE"
-date -u '+%Y-%m-%dT%H:%M:%SZ' > /home/pi/.rangetrack_last_check
+date -u '+%Y-%m-%dT%H:%M:%SZ' > "$RT_HOME/.rangetrack_last_check"
+
+# ── Helpers: restart the app, prove a version works, roll back ─────────────────
+
+write_status() {  # <result> <version> <detail>
+    local detail
+    detail=$(printf '%s' "$3" | tr -d '"\\')
+    printf '{"time":"%s","result":"%s","version":"%s","detail":"%s"}\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2" "$detail" > "$STATUS_FILE"
+}
+
+restart_app() {
+    # Restart the Flask server. It runs under systemd (rangetrack-server.service,
+    # Restart=always). This used to start its own copy instead, which raced systemd
+    # for port 5001: whenever the copy won, the service failed and restarted every
+    # ~10 s until the next reboot (53,084 times on a field unit, ~6 s of CPU each).
+    echo "$LOG_PREFIX Restarting server..."
+    pkill -f "python3 server.py" 2>/dev/null   # a copy left by an older version of this script
+    sudo systemctl restart rangetrack-server
+    for i in $(seq 1 20); do
+        if curl -s -o /dev/null "http://localhost:$PORT/" --max-time 1 2>/dev/null; then
+            echo "$LOG_PREFIX Server ready (PID $(systemctl show -p MainPID --value rangetrack-server))"
+            break
+        fi
+        sleep 1.5
+    done
+    systemctl is-active --quiet rangetrack-server \
+        || echo "$LOG_PREFIX ERROR: server failed to start — check server.log"
+
+    # Restart the browser so it loads the new pages. start.sh (run by the desktop
+    # session) supervises it and relaunches it within ~15 s. This used to launch one
+    # itself as well, and when the two overlapped a second browser was left running.
+    if pgrep -f "launch-timer/Phase2/start.sh" >/dev/null; then
+        pkill -f webkit_launch.py 2>/dev/null
+        pkill -f chromium 2>/dev/null
+        echo "$LOG_PREFIX Browser stopped; start.sh relaunches it"
+    else
+        echo "$LOG_PREFIX WARNING: start.sh isn't running, so the browser wasn't restarted"
+    fi
+}
+
+# Proves the version on disk works. Passes when, within 5 minutes (10 on 512 MB units):
+#   - the server's /api/health reports the version on disk, so the new code is what's running
+#   - /api/data answers with a launch list, so the main screen has its data
+#   - on units with a screen, the page checked in within the last minute (it asks every 10 s)
+#   - the update.sh on disk is valid, so the next update can still run
+# "lenient" (used after a roll back) also accepts older versions that have no /api/health.
+health_check() {
+    local mode=$1 want wait_s deadline screen why="the server never answered" tmp mem
+    want=$(git -C "$REPO_DIR" rev-parse --short HEAD)
+    if ! bash -n "$REPO_DIR/launch-timer/Phase2/update.sh" 2>/dev/null; then
+        echo "$LOG_PREFIX Health check FAILED: update.sh has a syntax error"
+        return 1
+    fi
+    wait_s=${RT_HEALTH_WAIT:-300}
+    mem=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo 2>/dev/null)
+    if [ -z "$RT_HEALTH_WAIT" ] && [ -n "$mem" ] && [ "$mem" -lt 800 ]; then
+        wait_s=600
+    fi
+    deadline=$(( $(date +%s) + wait_s ))
+    screen=""; pgrep -f "launch-timer/Phase2/start.sh" >/dev/null && screen=1
+    tmp=$(mktemp)
+    while :; do
+        rm -f "$tmp.h" "$tmp.d" "$tmp.v"
+        if curl -s -m 5 -o "$tmp.h" "http://localhost:$PORT/api/health" \
+           && curl -s -m 30 -o "$tmp.d" "http://localhost:$PORT/api/data"; then
+            curl -s -m 5 -o "$tmp.v" "http://localhost:$PORT/api/version"
+            MODE="$mode" WANT="$want" SCREEN="$screen" python3 - "$tmp" > "$tmp.r" <<'HC'
+import json, os, sys
+def load(p):
+    try:
+        return json.load(open(p))
+    except Exception:
+        return None
+t = sys.argv[1]
+h, d, v = load(t + '.h'), load(t + '.d'), load(t + '.v')
+if not isinstance(h, dict):
+    if os.environ['MODE'] != 'lenient' or not isinstance(v, dict):
+        print('the server has no working /api/health')
+        sys.exit()
+    h = {'version': v.get('version'), 'page_age': 0}   # an older version: no page check possible
+if h.get('version') != os.environ['WANT']:
+    print('the server is running %s, not %s' % (h.get('version'), os.environ['WANT']))
+elif not isinstance(d, dict) or not isinstance(d.get('launches'), list):
+    print('/api/data is broken')
+elif os.environ['SCREEN'] and (h.get('page_age') is None or h['page_age'] > 60):
+    print('the screen page never checked in')
+else:
+    print('ok')
+HC
+            why=$(cat "$tmp.r")
+        fi
+        [ "$why" = ok ] && break
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep "${RT_HEALTH_STEP:-10}"
+    done
+    rm -f "$tmp" "$tmp.h" "$tmp.d" "$tmp.v" "$tmp.r"
+    if [ "$why" = ok ]; then
+        echo "$LOG_PREFIX Health check passed ($want)"
+        return 0
+    fi
+    echo "$LOG_PREFIX Health check FAILED: $why"
+    return 1
+}
+
+roll_back() {  # <last good version> <version that failed>
+    echo "$LOG_PREFIX Rolling back to ${1:0:7}; ${2:0:7} won't be installed again"
+    { cat "$BAD_LIST" 2>/dev/null; echo "$2"; } | tail -20 > "$BAD_LIST.tmp" && mv "$BAD_LIST.tmp" "$BAD_LIST"
+    cp "$REPO_DIR/launch-timer/Phase2/settings.json" "$RT_TMP/rangetrack_settings.bak" 2>/dev/null
+    if ! git -C "$REPO_DIR" reset --hard "$1" --quiet; then
+        echo "$LOG_PREFIX ERROR: could not roll back to ${1:0:7}"
+        rm -f "$PENDING"
+        write_status rollback_failed "${2:0:7}" "git could not go back to ${1:0:7}"
+        return 1
+    fi
+    [ -f "$REPO_DIR/launch-timer/Phase2/settings.json" ] \
+        || cp "$RT_TMP/rangetrack_settings.bak" "$REPO_DIR/launch-timer/Phase2/settings.json" 2>/dev/null
+    chmod +x "$REPO_DIR/launch-timer/Phase2/update.sh" "$REPO_DIR/launch-timer/Phase2/start.sh" 2>/dev/null
+    restart_app
+    rm -f "$PENDING"
+    if health_check lenient; then
+        write_status rolled_back "${1:0:7}" "${2:0:7} failed its health check"
+    else
+        write_status rollback_unhealthy "${1:0:7}" "${2:0:7} failed its health check and ${1:0:7} is not healthy either"
+    fi
+    curl -s -X POST "http://localhost:$PORT/api/notify-push" -H "Content-Type: application/json" \
+        -d "{\"title\":\"UPDATE ROLLED BACK\",\"msg\":\"${2:0:7} failed its check, back on ${1:0:7}\"}" > /dev/null 2>&1
+}
 
 # ── Retire the nightly 4am reboot ──────────────────────────────────────────────
 # On these units the 4am reboot was the moment they dropped offline (some boots
@@ -75,15 +209,35 @@ if ! git status --short > /dev/null 2>&1; then
     exit 1
 fi
 
+# ── Finish an unproven update ──────────────────────────────────────────────────
+# A run cut off (power loss, reboot, killed) after installing a new version but before
+# its health check leaves PENDING behind. Finish that check first.
+if [ -f "$PENDING" ]; then
+    read -r P_FROM P_TO < "$PENDING"
+    if [ -n "$P_TO" ] && [ "$(git rev-parse HEAD)" = "$P_TO" ]; then
+        echo "$LOG_PREFIX The update to ${P_TO:0:7} was never confirmed — checking it now"
+        if health_check strict; then
+            rm -f "$PENDING"; write_status ok "${P_TO:0:7}" "confirmed by a later run"
+        else
+            roll_back "$P_FROM" "$P_TO"
+            exit 0
+        fi
+    else
+        rm -f "$PENDING"
+    fi
+fi
+
 # Check we are on the right branch (or switch to it). Force the switch, discarding
 # local changes to tracked files (e.g. settings.json the app writes) — we hard-reset
 # to origin below anyway, so a dirty tree must not block a channel switch.
 SWITCHED=""
+FROM=$(git rev-parse HEAD)   # the version running now: what a failed update rolls back to
 CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 if [ "$CURRENT_BRANCH" != "$BRANCH" ]; then
     echo "$LOG_PREFIX WARNING: on branch '$CURRENT_BRANCH', switching to '$BRANCH'"
     git fetch origin "$BRANCH" --quiet 2>/dev/null
-    git checkout -f -B "$BRANCH" "origin/$BRANCH" --quiet || { echo "$LOG_PREFIX ERROR: cannot checkout $BRANCH"; exit 1; }
+    echo "$FROM $(git rev-parse "origin/$BRANCH" 2>/dev/null)" > "$PENDING"
+    git checkout -f -B "$BRANCH" "origin/$BRANCH" --quiet || { rm -f "$PENDING"; echo "$LOG_PREFIX ERROR: cannot checkout $BRANCH"; exit 1; }
     SWITCHED=1
 fi
 
@@ -110,6 +264,11 @@ if [ "$LOCAL" = "$REMOTE" ] && [ -z "$SWITCHED" ]; then
     exit 0
 fi
 
+if [ -z "$SWITCHED" ] && grep -qx "$REMOTE" "$BAD_LIST" 2>/dev/null; then
+    echo "$LOG_PREFIX Skipping ${REMOTE:0:7}: it failed its health check before (staying on ${LOCAL:0:7})"
+    exit 0
+fi
+
 echo "$LOG_PREFIX Update available: $LOCAL → $REMOTE"
 
 # ── Apply update ───────────────────────────────────────────────────────────────
@@ -117,26 +276,26 @@ echo "$LOG_PREFIX Update available: $LOCAL → $REMOTE"
 # Preserve user settings across the hard reset. settings.json is now untracked
 # (git won't touch it), but this also covers the one-time transition update where
 # it's still tracked and would otherwise be wiped back to repo defaults.
-cp "$REPO_DIR/launch-timer/Phase2/settings.json" /tmp/rangetrack_settings.bak 2>/dev/null
+cp "$REPO_DIR/launch-timer/Phase2/settings.json" "$RT_TMP/rangetrack_settings.bak" 2>/dev/null
 
-# Hard reset — always matches remote exactly, no conflicts possible
+# Hard reset — always matches remote exactly, no conflicts possible.
+# PENDING marks the new version as unproven until its health check passes.
+echo "$FROM $REMOTE" > "$PENDING"
 git reset --hard "origin/$BRANCH"
 RESET_EXIT=$?
 
 if [ $RESET_EXIT -ne 0 ]; then
     echo "$LOG_PREFIX ERROR: git reset --hard failed (exit $RESET_EXIT) — aborting"
+    rm -f "$PENDING"
     exit 1
 fi
 
 # Restore user settings if the reset removed them (transition update)
-if [ ! -f "$REPO_DIR/launch-timer/Phase2/settings.json" ] && [ -f /tmp/rangetrack_settings.bak ]; then
-    cp /tmp/rangetrack_settings.bak "$REPO_DIR/launch-timer/Phase2/settings.json"
+if [ ! -f "$REPO_DIR/launch-timer/Phase2/settings.json" ] && [ -f "$RT_TMP/rangetrack_settings.bak" ]; then
+    cp "$RT_TMP/rangetrack_settings.bak" "$REPO_DIR/launch-timer/Phase2/settings.json"
     echo "$LOG_PREFIX Restored user settings after reset"
 fi
 
-# Back up server.py BEFORE the reset so corruption recovery has a fallback
-BACKUP_PY="/home/pi/.rangetrack_server_backup.py"
-cp "$REPO_DIR/launch-timer/Phase2/server.py" "$BACKUP_PY" 2>/dev/null
 # Ensure key files are owned by pi so server.py can write settings etc.
 chown pi:pi "$REPO_DIR/launch-timer/Phase2/settings.json" 2>/dev/null
 chown pi:pi "$REPO_DIR/launch-timer/Phase2/data_cache.json" 2>/dev/null
@@ -206,8 +365,8 @@ ExecStart=/usr/bin/python3 server.py
 Restart=always
 RestartSec=3
 Nice=-10
-StandardOutput=append:/home/pi/server.log
-StandardError=append:/home/pi/server.log
+StandardOutput=append:$RT_HOME/server.log
+StandardError=append:$RT_HOME/server.log
 
 [Install]
 WantedBy=multi-user.target
@@ -261,9 +420,9 @@ fi
 # Ensure gnome-keyring is permanently disabled
 CHANGED_KR=0
 for KR in gnome-keyring-secrets gnome-keyring-ssh gnome-keyring-pkcs11 gnome-keyring-gpg; do
-    KR_FILE="/home/pi/.config/autostart/${KR}.desktop"
+    KR_FILE="$RT_HOME/.config/autostart/${KR}.desktop"
     if [ ! -f "$KR_FILE" ] || ! grep -q "Hidden=true" "$KR_FILE" 2>/dev/null; then
-        mkdir -p /home/pi/.config/autostart
+        mkdir -p "$RT_HOME/.config/autostart"
         printf '[Desktop Entry]\nType=Application\nHidden=true\n' > "$KR_FILE"
         CHANGED_KR=1
     fi
@@ -273,46 +432,29 @@ done
 # ── Clear cache + restart ──────────────────────────────────────────────────────
 
 # Rotate server log — keep last 500 lines to prevent SD card fill
-if [ -f /home/pi/server.log ]; then
-    tail -500 /home/pi/server.log > /tmp/server.log.tmp && mv /tmp/server.log.tmp /home/pi/server.log
+if [ -f "$RT_HOME/server.log" ]; then
+    tail -500 "$RT_HOME/server.log" > "$RT_TMP/server.log.tmp" && mv "$RT_TMP/server.log.tmp" "$RT_HOME/server.log"
 fi
 
-# Restart the Flask server. It runs under systemd (rangetrack-server.service,
-# Restart=always). This used to start its own copy instead, which raced systemd
-# for port 5001: whenever the copy won, the service failed and restarted every
-# ~10 s until the next reboot (53,084 times on a field unit, ~6 s of CPU each).
-echo "$LOG_PREFIX Restarting server..."
-pkill -f "python3 server.py" 2>/dev/null   # a copy left by an older version of this script
-sudo systemctl restart rangetrack-server
-for i in $(seq 1 20); do
-    if curl -s -o /dev/null http://localhost:5001/ --max-time 1 2>/dev/null; then
-        echo "$LOG_PREFIX Server ready (PID $(systemctl show -p MainPID --value rangetrack-server))"
-        break
-    fi
-    sleep 1.5
-done
-systemctl is-active --quiet rangetrack-server \
-    || echo "$LOG_PREFIX ERROR: server failed to start — check server.log"
+restart_app
 
-# Restart the browser so it loads the new pages. start.sh (run by the desktop
-# session) supervises it and relaunches it within ~15 s. This used to launch one
-# itself as well, and when the two overlapped a second browser was left running.
-if pgrep -f "launch-timer/Phase2/start.sh" >/dev/null; then
-    pkill -f webkit_launch.py 2>/dev/null
-    pkill -f chromium 2>/dev/null
-    echo "$LOG_PREFIX Browser stopped; start.sh relaunches it"
+# ── Prove the new version works, or go back ────────────────────────────────────
+if health_check strict; then
+    rm -f "$PENDING"
+    write_status ok "${NEW_HEAD:0:7}" "updated from ${FROM:0:7}"
 else
-    echo "$LOG_PREFIX WARNING: start.sh isn't running, so the browser wasn't restarted"
+    roll_back "$FROM" "$NEW_HEAD"
+    exit 0
 fi
 
 # ── Log the update ─────────────────────────────────────────────────────────────
 
 SHORT=$(git -C "$REPO_DIR" log -1 --pretty="%s" 2>/dev/null)
 TIME=$(date '+%Y-%m-%d %H:%M:%S')
-COMMIT_MSG="$SHORT" COMMIT_TIME="$TIME" COMMIT_FROM="$LOCAL" COMMIT_TO="$NEW_HEAD" \
+COMMIT_MSG="$SHORT" COMMIT_TIME="$TIME" COMMIT_FROM="$FROM" COMMIT_TO="$NEW_HEAD" UPDATE_LOG="$UPDATE_LOG" \
 python3 - <<'PYEOF'
 import json, os
-log_file = os.environ['HOME'] + '/.rangetrack_updates.json'
+log_file = os.environ['UPDATE_LOG']
 entry = {
     'time':   os.environ.get('COMMIT_TIME', ''),
     'commit': os.environ.get('COMMIT_MSG',  ''),
@@ -332,6 +474,6 @@ print('Update logged.')
 PYEOF
 
 echo "$LOG_PREFIX Done: $SHORT"
-curl -s -X POST http://localhost:5001/api/notify-push \
+curl -s -X POST "http://localhost:$PORT/api/notify-push" \
     -H "Content-Type: application/json" \
     -d "{\"title\":\"UPDATE COMPLETE\",\"msg\":\"$SHORT\"}" > /dev/null 2>&1

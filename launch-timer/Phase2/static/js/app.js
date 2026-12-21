@@ -392,24 +392,6 @@ function getHour() {
   return h;
 }
 
-function lerp(a, b, t) { return a + (b - a) * t; }
-
-function hexToRgb(hex) {
-  const r = parseInt(hex.slice(1,3),16);
-  const g = parseInt(hex.slice(3,5),16);
-  const b = parseInt(hex.slice(5,7),16);
-  return [r, g, b];
-}
-
-function lerpColor(c1, c2, t) {
-  const [r1,g1,b1] = hexToRgb(c1);
-  const [r2,g2,b2] = hexToRgb(c2);
-  const r = Math.round(r1 + (r2-r1)*t);
-  const g = Math.round(g1 + (g2-g1)*t);
-  const b = Math.round(b1 + (b2-b1)*t);
-  return `rgb(${r},${g},${b})`;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 //  SKY / TIME-OF-DAY
 // ─────────────────────────────────────────────────────────────────────────────
@@ -523,29 +505,6 @@ function mulberry32(seed) {
     t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
     return ((t ^ t >>> 14) >>> 0) / 4294967296;
   };
-}
-
-function drawRoad() {
-  drawRect(0, ROAD_Y, W, 18, '#3a3a3a');
-  drawRect(0, ROAD_Y, W, 2,  '#5a5a5a');
-  drawRect(0, ROAD_Y+16, W, 2,  '#5a5a5a');
-  ctx.fillStyle = '#6a6a3a';
-  for (let x = 0; x < W; x += 20) ctx.fillRect(x, ROAD_Y+8, 10, 2);
-}
-
-function drawPixelGrass() {
-  const rng = mulberry32(123);
-  const colors = ['#4a7c2a','#6a9c4a','#5a8c3a','#3a6c1a'];
-  for (let i = 0; i < 400; i++) {
-    const gx = rng() * W;
-    const gy = 368 + rng() * (BAR_Y - 368 - 20);
-    ctx.fillStyle = colors[Math.floor(rng() * 4)];
-    const style = Math.floor(rng() * 4);
-    if (style === 0)      { ctx.fillRect(gx, gy-3, 1, 3); }
-    else if (style === 1) { ctx.fillRect(gx, gy, 2, 3); }
-    else if (style === 2) { ctx.fillRect(gx, gy, 1, 1); }
-    else                  { ctx.fillRect(gx, gy-3, 1, 3); }
-  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1155,18 +1114,6 @@ function drawFalcon9(x, y) {
   for(let i=-1;i<=1;i++) drawOval(x+i*4, y-7, 2, 3, '#1a1a1a');
 }
 
-function drawStarship(x, y) {
-  const sc=1.4;
-  drawRect(x-Math.round(12*sc), y-Math.round(120*sc), Math.round(24*sc), Math.round(120*sc), '#c0c0c0', '#888888', 1);
-  drawRect(x-Math.round(12*sc), y-Math.round(220*sc), Math.round(24*sc), Math.round(100*sc), '#d0d0d0', '#888888', 1);
-  ctx.fillStyle='#b0b0b0';
-  ctx.beginPath();
-  ctx.moveTo(x-Math.round(12*sc), y-Math.round(220*sc));
-  ctx.lineTo(x, y-Math.round(240*sc));
-  ctx.lineTo(x+Math.round(12*sc), y-Math.round(220*sc));
-  ctx.fill();
-}
-
 function drawElectron(x, y) {
   drawRect(x-5, y-80, 10, 80, '#1a1a1a', '#333333', 1);
   ctx.fillStyle='#1a1a1a';
@@ -1594,6 +1541,51 @@ function drawCountdown() {
     ctx.fillText(lbl, bx+BW/2, by+BH-3);
   });
 
+  // Hanging tab under the clock: square top, rounded bottom corners (DELAYED/SCRUBBED and SIMULTANEOUS)
+  const _tabPath = (x, y, w, h) => {
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + w, y);
+    ctx.lineTo(x + w, y + h - 4);
+    ctx.arcTo(x + w, y + h, x + w - 4, y + h, 4);
+    ctx.lineTo(x + 4, y + h);
+    ctx.arcTo(x, y + h, x, y + h - 4, 4);
+    ctx.closePath();
+  };
+
+  // Simultaneous launch — another launch within 5 min of this one. One line, hung under the clock;
+  // when the DELAYED/SCRUBBED tab is showing it hangs under that instead (tucked 4px under its
+  // rounded corners, and drawn first so that tab sits on top).
+  const _simNext = launch.t0 && state.launches.length > 1
+    ? state.launches.find((l, i) => i !== state.currentIdx && l.t0 && !state.buriedLaunchIds.includes(l.id))
+    : null;
+  if (_simNext && Math.abs(new Date(launch.t0) - new Date(_simNext.t0)) <= 5 * 60000) {
+    const _stX = _showTab ? BX - 16 - _dlw / 2 : BX - 16;
+    const _stW = _showTab ? TOTAL_W + 32 + _dlw : TOTAL_W + 32;
+    const _stY = BY - 6 + BH + 30 + (_showTab ? (_isScrub ? 26 : 18) - 4 : 0);
+    const _stH = _showTab ? 20 : 16;
+    ctx.fillStyle = 'rgba(22,58,96,0.95)';
+    _tabPath(_stX, _stY, _stW, _stH); ctx.fill();
+
+    const _sLbl = 'SAME TIME:';
+    const _sVeh = (_simNext.vehicle || (_simNext.name || '').split(' | ').pop()).toUpperCase();
+    const _sLocParts = (_simNext.location || '').split(', ').filter(p => p && p !== 'USA')
+      .map(p => p.replace(/^SpaceX /, '').toUpperCase());
+    ctx.font = '8px "Press Start 2P"'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    const _sGap = ctx.measureText(' ').width;
+    const _sRoom = _stW - 16 - ctx.measureText(_sLbl).width - _sGap;
+    const _sFor = loc => loc ? `${_sVeh} FROM ${loc}` : _sVeh;
+    let _sTxt = _sFor(_sLocParts.join(', '));
+    if (ctx.measureText(_sTxt).width > _sRoom) _sTxt = _sFor(_sLocParts[0] || '');  // drop state/country
+    while (_sTxt.length > 4 && ctx.measureText(_sTxt).width > _sRoom) _sTxt = _sTxt.slice(0, -2) + '…';
+    const _sWL = ctx.measureText(_sLbl).width;
+    const _sX = _stX + _stW / 2 - (_sWL + _sGap + ctx.measureText(_sTxt).width) / 2;
+    const _sY = _stY + _stH - 8;  // middle of the visible part
+    ctx.fillStyle = '#8fd0ff'; ctx.fillText(_sLbl, _sX, _sY);
+    ctx.fillStyle = '#ffffff'; ctx.fillText(_sTxt, _sX + _sWL + _sGap, _sY);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
+  }
+
   // Tab — flush with outer edge of border
   if (_showTab) {
     const _tabX = BX - 16 - _dlw / 2;
@@ -1601,14 +1593,7 @@ function drawCountdown() {
     const _tabY = BY - 6 + BH + 30;
     const _tabH = _isScrub ? 26 : 18;  // taller for scrub to fit two lines
     ctx.fillStyle = `rgba(180,28,0,${_dbp})`;
-    ctx.beginPath();
-    ctx.moveTo(_tabX, _tabY);
-    ctx.lineTo(_tabX + _tabW, _tabY);
-    ctx.lineTo(_tabX + _tabW, _tabY + _tabH - 4);
-    ctx.arcTo(_tabX + _tabW, _tabY + _tabH, _tabX + _tabW - 4, _tabY + _tabH, 4);
-    ctx.lineTo(_tabX + 4, _tabY + _tabH);
-    ctx.arcTo(_tabX, _tabY + _tabH, _tabX, _tabY + _tabH - 4, 4);
-    ctx.closePath();
+    _tabPath(_tabX, _tabY, _tabW, _tabH);
     ctx.fill();
     ctx.fillStyle = `rgba(255,255,255,${_dbp})`;
     ctx.textAlign = 'center';
@@ -1624,35 +1609,6 @@ function drawCountdown() {
       ctx.fillText(`DELAYED  ${_delayedStr}`, _tabX + _tabW / 2, _tabY + _tabH / 2);
     }
     ctx.textBaseline = 'alphabetic';
-  }
-
-  // Simultaneous launch banner — shown when the next launch has the same NET (within 5 min)
-  if (state.launches.length > 1) {
-    const primary = state.launches[state.currentIdx];
-    const next    = state.launches.find((l, i) => i !== state.currentIdx && l.t0 && !state.buriedLaunchIds.includes(l.id));
-    if (primary && next && primary.t0 && next.t0) {
-      const diff = Math.abs(new Date(primary.t0) - new Date(next.t0)) / 60000;
-      if (diff <= 5) {
-        const _simY  = BY + BH + 26;
-        const _simW  = TOTAL_W + 32;
-        const _simCX = BX - 16 + _simW / 2;
-        ctx.fillStyle = 'rgba(20,20,28,0.85)';
-        ctx.beginPath(); roundRectPath(BX-16, _simY, _simW, 20, 3); ctx.fill();
-        ctx.strokeStyle = 'rgba(74,158,222,0.4)'; ctx.lineWidth = 1;
-        ctx.beginPath(); roundRectPath(BX-16, _simY, _simW, 20, 3); ctx.stroke();
-
-        ctx.fillStyle = 'rgba(74,158,222,0.6)';
-        ctx.font = 'bold 5px "Press Start 2P"'; ctx.textAlign = 'center';
-        ctx.fillText('SIMULTANEOUS LAUNCH', _simCX, _simY + 7);
-
-        const _sName = (next.name || '').split(' | ').pop().toUpperCase();
-        const _sLoc  = (next.location || next.pad || '').toUpperCase().slice(0, 30);
-        const _sTxt  = (_sName.length > 24 ? _sName.slice(0, 22) + '…' : _sName) + '  ·  ' + _sLoc;
-        ctx.fillStyle = 'rgba(255,255,255,0.7)';
-        ctx.font = '5px "Press Start 2P"'; ctx.textAlign = 'center';
-        ctx.fillText(_sTxt, _simCX, _simY + 16);
-      }
-    }
   }
 }
 
@@ -2815,7 +2771,7 @@ function startPolling() {
   setInterval(async () => {
     try {
       const r = await fetch('/api/notify', { cache: 'no-store' });
-      if (!r.ok) return;
+      if (!r.ok) { r.text().catch(() => {}); return; }  // read it anyway: unread answers leak (see watchdog)
       const msgs = await r.json();
       if (!msgs.length) return;
       const m = msgs[0];
@@ -3041,7 +2997,12 @@ function restoreState() {
   let _wdOverlay = null;
   setInterval(async () => {
     try {
-      const r = await fetch('/api/data?_wd=1', { cache: 'no-store' });
+      const r = await fetch('/api/data?_wd=page', { cache: 'no-store' });  // _wd=page: only the screen sends this (see /api/health)
+      // Always read the answer, even though only r.ok matters. An unread answer keeps a
+      // shared-memory block open in the page until garbage collection, which a tiny answer
+      // never triggers: one leaked block per check hit the page's 1024 open-file limit in
+      // ~3 h on a Pi 3B+ (frozen screen / stuck on RECONNECTING).
+      await r.text();
       if (r.ok) {
         _wdFails = 0;
         if (_wdOverlay) { window.location.reload(); }

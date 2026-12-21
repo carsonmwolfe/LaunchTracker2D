@@ -12,6 +12,7 @@ import threading
 import time
 import requests
 import json
+import hashlib
 import subprocess
 from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, send_from_directory, request, redirect
@@ -49,7 +50,26 @@ def _cors(response):
     response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
     response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
     response.headers['Access-Control-Allow-Private-Network'] = 'true'
+    if request.path.startswith('/api/'):
+        # Live data: don't let the browser save a copy. Chromium was writing every
+        # ~4 MB /api/data answer into its disk cache on the SD card (~1 GB/day).
+        response.headers.setdefault('Cache-Control', 'no-store')
     return response
+
+_STARTED   = time.time()
+_page_seen = 0.0   # last time the screen's page checked in (see /api/health)
+
+@app.before_request
+def _watchdog_check():
+    # The page asks /api/data?_wd=1 every 10 s only to see if the server is up. The full
+    # answer is ~4 MB (year_launches) and costs ~0.7 s of CPU on a Pi 3B+, so answer small.
+    # The screen's own page sends _wd=page, which proves it loaded and its code runs.
+    # Other checkers (the watchdog, scripts) send _wd=1 so they don't count as the page.
+    global _page_seen
+    if request.path == '/api/data' and request.args.get('_wd'):
+        if request.args.get('_wd') == 'page':
+            _page_seen = time.time()
+        return jsonify({'ok': True})
 
 SETTINGS_FILE = os.path.join(BASE_DIR, 'settings.json')
 LL2_BASE      = 'https://ll.thespacedevs.com/2.3.0'
@@ -357,6 +377,7 @@ def _is_valid(launch):
 # ── Central data cache ────────────────────────────────────────────────────────
 
 CACHE_FILE      = os.path.join(BASE_DIR, 'data_cache.json')
+YEAR_CACHE_FILE = os.path.join(BASE_DIR, 'data_cache_year.json')  # year_launches only
 T0_HIST_FILE    = os.path.join(os.path.expanduser('~'), '.rangetrack_t0_history.json')
 T0_HIST_SEED    = os.path.join(BASE_DIR, 't0_history_seed.json')
 _cache_lock   = threading.Lock()   # guards all _data_cache mutations
@@ -418,15 +439,35 @@ _data_cache = {
     'hourly_fetched':   0,    # timestamp of last year/events fetch
 }
 
+def _slim_year(launches):
+    """Keep only what the year count and leaderboard read: time and provider name.
+    Raw LL2 entries are ~10 KB each (~4.5 MB on disk, ~11 MB of server memory, and
+    sent to the browser in every /api/data answer); slimmed they're ~0.2 MB."""
+    out = []
+    for l in launches or []:
+        if not isinstance(l, dict):
+            continue
+        lsp = l.get('launch_service_provider')
+        out.append({
+            'id':           l.get('id'),
+            'name':         l.get('name'),
+            'net':          l.get('net'),
+            'window_start': l.get('window_start'),
+            'launch_service_provider': {'name': lsp.get('name') if isinstance(lsp, dict) else None},
+        })
+    return out
+
 def _load_cache():
-    """Load persisted cache from disk on startup so data is available immediately."""
+    """Load persisted cache from disk on startup so data is available immediately.
+    year_launches has its own file; older installs kept it in CACHE_FILE, which is
+    still read so an update doesn't lose it (the next save moves it)."""
     try:
         with open(CACHE_FILE) as f:
             saved = json.load(f)
         all_launches = saved.get('launches', [])
         valid = [l for l in all_launches if _is_valid(l)]
         _data_cache['launches']       = valid
-        _data_cache['year_launches']  = saved.get('year_launches', [])
+        _data_cache['year_launches']  = _slim_year(saved.get('year_launches', []))
         _data_cache['events']         = saved.get('events', [])
         _data_cache['fetched_at']     = saved.get('fetched_at', 0)
         _data_cache['hourly_fetched'] = saved.get('hourly_fetched', 0)
@@ -438,18 +479,62 @@ def _load_cache():
         print(f'[{_ts()}] No cache file yet — will fetch fresh data')
     except Exception as e:
         print(f'[{_ts()}] Cache load error: {e}')
+    try:
+        with open(YEAR_CACHE_FILE) as f:
+            text = f.read()
+        loaded = json.loads(text)
+        if isinstance(loaded, list):
+            year = _slim_year(loaded)
+            _data_cache['year_launches'] = year
+            if json.dumps(year) == text:
+                # Already on disk as-is: don't rewrite it until the content changes
+                _saved_cache['year_obj']  = year
+                _saved_cache['year_hash'] = hashlib.sha1(text.encode()).hexdigest()
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        print(f'[{_ts()}] Year cache load error: {e}')
+
+# What _save_cache last wrote, so unchanged data isn't rewritten every refresh
+_saved_cache = {'year_obj': None, 'year_hash': None, 'main_key': None, 'main_at': 0}
+MAIN_CACHE_MAX_AGE = 1800   # rewrite the small file at least this often (keeps fetched_at close)
+
+def _write_atomic(path, text):
+    """Temp file + fsync + rename: a power cut leaves the old file or the new one, never half."""
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 def _save_cache():
-    """Persist current cache to disk so reboots don't lose data."""
+    """Persist the cache so reboots don't lose data. Runs after every refresh (every 5 min,
+    every minute near a launch), so each file is rewritten only when its contents changed.
+    Rewriting the old ~4.6 MB file every refresh cost the SD card ~1.4 GB of writes a day."""
     try:
-        with open(CACHE_FILE, 'w') as f:
-            json.dump({
+        with _cache_lock:
+            year = _data_cache['year_launches']
+            main = {
                 'launches':       _data_cache['launches'],
-                'year_launches':  _data_cache['year_launches'],
                 'events':         _data_cache['events'],
                 'fetched_at':     _data_cache['fetched_at'],
                 'hourly_fetched': _data_cache['hourly_fetched'],
-            }, f)
+            }
+        # The hourly fetch swaps in a new list; the same list object means nothing new.
+        if year is not _saved_cache['year_obj']:
+            text = json.dumps(year)
+            h = hashlib.sha1(text.encode()).hexdigest()
+            if h != _saved_cache['year_hash']:
+                _write_atomic(YEAR_CACHE_FILE, text)
+                _saved_cache['year_hash'] = h
+            _saved_cache['year_obj'] = year
+        key = json.dumps([main['launches'], main['events']], sort_keys=True)
+        now = time.time()
+        if key != _saved_cache['main_key'] or now - _saved_cache['main_at'] >= MAIN_CACHE_MAX_AGE:
+            _write_atomic(CACHE_FILE, json.dumps(main))
+            _saved_cache['main_key'] = key
+            _saved_cache['main_at']  = now
     except Exception as e:
         print(f'[{_ts()}] Cache save error: {e}')
 
@@ -631,7 +716,7 @@ def _refresh_all(force_hourly=False):
                     print(f'[{_ts()}] Keeping cached year launches ({len(cached_year)}) over fetch ({len(year)})')
                 else:
                     with _cache_lock:
-                        _data_cache['year_launches'] = year
+                        _data_cache['year_launches'] = _slim_year(year)
             time.sleep(5)
             events = _fetch_events()
             if events is not None:
@@ -970,10 +1055,6 @@ def settings_page():
 def wifi_page():
     return send_from_directory(os.path.join(BASE_DIR, 'static'), 'wifi.html')
 
-@app.route('/dashboard')
-def dashboard_page():
-    return send_from_directory(os.path.join(BASE_DIR, 'static'), 'dashboard.html')
-
 @app.route('/positioner')
 def positioner_page():
     return send_from_directory(os.path.join(BASE_DIR, 'static'), 'asset-positioner.html')
@@ -1104,10 +1185,6 @@ def api_launches():
 def api_weather():
     return jsonify(_get_weather())
 
-@app.route('/api/events')
-def api_events():
-    return jsonify(_data_cache.get('events', []))
-
 @app.route('/api/launches/year')
 def api_launches_year():
     return jsonify(_this_year(_data_cache.get('year_launches', [])))
@@ -1171,11 +1248,6 @@ def set_brightness():
         return jsonify({'ok': False, 'error': str(e)})
     return jsonify({'ok': True})
 
-
-@app.route('/api/panel')
-def api_panel():
-    """Stub — native panel toggle not implemented yet."""
-    return jsonify({'ok': True})
 
 @app.route('/api/osk')
 def api_osk():
@@ -1311,6 +1383,18 @@ def notify_push():
 def get_version():
     return jsonify({'version': VERSION})
 
+@app.route('/api/health')
+def api_health():
+    """Is this version running and is the screen alive? Read by update.sh after an update
+    (it rolls back if not) and by the watchdog. page_age: seconds since the page last checked in."""
+    fetched = _data_cache.get('fetched_at', 0)
+    return jsonify({
+        'version':  VERSION,
+        'uptime':   int(time.time() - _STARTED),
+        'page_age': int(time.time() - _page_seen) if _page_seen else None,
+        'data_age': int(time.time() - fetched) if fetched else None,
+    })
+
 # ── Reboot ────────────────────────────────────────────────────────────────────
 
 @app.route('/api/reboot', methods=['POST'])
@@ -1318,16 +1402,6 @@ def reboot():
     threading.Thread(
         target=lambda: (time.sleep(1), subprocess.Popen(['sudo', '/sbin/reboot'])),
         daemon=True).start()
-    return jsonify({'ok': True})
-
-@app.route('/api/update', methods=['POST'])
-def force_update():
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'update.sh')
-    def _run():
-        with open('/home/pi/update.log', 'a') as f:
-            subprocess.Popen(['bash', script], stdout=f, stderr=subprocess.STDOUT)
-    threading.Thread(target=_run, daemon=True).start()
-    _notify_write('UPDATE', 'Force update triggered from Mission Control')
     return jsonify({'ok': True})
 
 

@@ -4,3 +4,5 @@ __pycache__/
 t0_history.json
 email_config.json
 settings.json
+data_cache_year.json
+*.tmp

@@ -543,14 +543,6 @@
       } catch(e) {
         document.getElementById('sys-weather').textContent = 'UNAVAILABLE';
       }
-      // LL2 cache status
-      try {
-        const r = await fetch('/api/events');
-        const d = await r.json();
-        document.getElementById('sys-ll2').textContent = d.length > 0 ? 'POPULATED' : 'EMPTY';
-      } catch(e) {
-        document.getElementById('sys-ll2').textContent = 'UNAVAILABLE';
-      }
     }
 
     // Clock

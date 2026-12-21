@@ -61,6 +61,13 @@ fi
 # Browser output, overwritten on every launch so it can't grow without bound.
 BROWSER_LOG="/home/pi/browser.log"
 
+# Chromium's profile and cache live in RAM, not on the SD card. Chromium kept rewriting
+# them (a 4 MB statistics file, caches, history, the page's saved state): ~370 MB/day
+# on a Pi 3B+, the biggest writer left. The first launch after boot copies the card's
+# profile in; nothing is ever written back, so it resets at reboot, which only drops
+# the page's saved state (the local server refills it in a second or two).
+RAM_PROFILE=/dev/shm/rangetrack-chromium
+
 # Starts the browser and writes its PID to $BROWSER_PIDFILE. Prints nothing and
 # must never be called as $(launch_browser): command substitution waits until
 # every writer closes the pipe, and the backgrounded browser inherits it, so the
@@ -69,13 +76,26 @@ BROWSER_LOG="/home/pi/browser.log"
 launch_browser() {
     if [ "$USING_CHROMIUM" -eq 1 ]; then
         echo "[$(date '+%H:%M:%S')] Launching Chromium GPU (${MEM_MB}MB)" >> "$SERVER_LOG"
-        rm -f /home/pi/.config/chromium/Singleton* 2>/dev/null
-        "$CHROMIUM_BIN" $CHROMIUM_FLAGS --app="$APP_URL" > "$BROWSER_LOG" 2>&1 < /dev/null &
+        if [ ! -d "$RAM_PROFILE/Default" ]; then
+            mkdir -p "$RAM_PROFILE"
+            cp -a /home/pi/.config/chromium/. "$RAM_PROFILE/" 2>/dev/null
+        fi
+        rm -f "$RAM_PROFILE"/Singleton* 2>/dev/null
+        "$CHROMIUM_BIN" $CHROMIUM_FLAGS --user-data-dir="$RAM_PROFILE" --disk-cache-dir="$RAM_PROFILE/cache" \
+            --app="$APP_URL" > "$BROWSER_LOG" 2>&1 < /dev/null &
     else
         echo "[$(date '+%H:%M:%S')] Launching WebKit (${MEM_MB}MB)" >> "$SERVER_LOG"
         python3 "$APP_DIR/webkit_launch.py" "$APP_URL" > "$BROWSER_LOG" 2>&1 < /dev/null &
     fi
     echo $! > "$BROWSER_PIDFILE"
+    BROWSER_STARTED=$(date +%s)
+}
+
+# Seconds since the screen's page last checked in with the server (it does every 10 s),
+# "none" if it never has, empty if the server didn't answer (or is an older version).
+page_age() {
+    curl -s -m 3 http://localhost:5001/api/health 2>/dev/null \
+        | grep -o '"page_age": *[0-9a-z]*' | sed 's/.*: *//; s/null/none/'
 }
 
 # Counts live renderer processes. A live browser PID does not mean the screen
@@ -95,6 +115,7 @@ launch_browser
 BROWSER_PID=$(cat "$BROWSER_PIDFILE" 2>/dev/null)
 MISSING_RENDERER=0
 LOOPS=0
+LAST_PAGE_RESTART=0
 
 # Supervisor: relaunch the browser if it dies or loses its renderer
 # (systemd handles the server)
@@ -120,6 +141,26 @@ while true; do
     else
         MISSING_RENDERER=0
     fi
+    # A page that stopped checking in gets a fresh browser: a frozen page, a crashed script,
+    # or a browser error page ("This site can't be reached") left from a moment the server
+    # was down, none of which the renderer check above can see. Only while the server is
+    # up, once the browser has had 3 min to start, and at most every 10 min.
+    if [ $((LOOPS % 4)) -eq 2 ]; then
+        AGE=$(page_age); NOW=$(date +%s)
+        if [ -n "$AGE" ] && { [ "$AGE" = none ] || [ "$AGE" -gt 120 ]; } \
+           && [ $((NOW - BROWSER_STARTED)) -gt 180 ] && [ $((NOW - LAST_PAGE_RESTART)) -gt 600 ]; then
+            echo "[$(date '+%H:%M:%S')] Page hasn't checked in (${AGE}s) — restarting browser" >> "$SERVER_LOG"
+            LAST_PAGE_RESTART=$NOW
+            kill "$BROWSER_PID" 2>/dev/null
+            sleep 3
+            kill -9 "$BROWSER_PID" 2>/dev/null
+            launch_browser
+            BROWSER_PID=$(cat "$BROWSER_PIDFILE" 2>/dev/null)
+            MISSING_RENDERER=0
+            continue
+        fi
+    fi
+
     # Two misses in a row (~30s) so a browser that is still starting up is left alone.
     if [ "$MISSING_RENDERER" -ge 2 ]; then
         echo "[$(date '+%H:%M:%S')] Renderer gone (PID $BROWSER_PID alive) — restarting browser" >> "$SERVER_LOG"
