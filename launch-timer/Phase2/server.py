@@ -844,6 +844,99 @@ def _get_mem_mb():
     except Exception:
         return None
 
+# ── Health details for the relay (Mission Control's Health tab) ──────────────
+# Every reading is cheap (/proc and /sys) and optional: one that fails is left out,
+# never breaks the ping. The OS-freeze check reads the package database, so it runs
+# once an hour.
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except Exception:
+        return ''
+
+def _throttled():
+    """The firmware's power/heat flags (bit 0 under-voltage now, 16 since boot...)."""
+    raw = _read('/sys/devices/platform/soc/soc:firmware/get_throttled').strip()
+    if not raw:
+        try:
+            raw = subprocess.run(['vcgencmd', 'get_throttled'], capture_output=True,
+                                 text=True, timeout=3).stdout.strip().split('=')[-1]
+        except Exception:
+            return None
+    try:
+        return int(raw, 16)
+    except ValueError:
+        return None
+
+def _os_freeze():
+    """How many packages are held, whether the daily apt downloads are off and whether
+    the SD card's journal is on 60 s (see install_os_settings.sh)."""
+    status = _read('/var/lib/dpkg/status')
+    return {
+        'held':      status.count('Status: hold ok installed') if status else None,
+        'apt_off':   os.path.realpath('/etc/systemd/system/apt-daily.timer') == '/dev/null',
+        'sd_commit': any(l.split()[1:2] == ['/'] and 'commit=60' in l for l in _read('/proc/mounts').splitlines()),
+    }
+
+_os_info = {}
+_freeze = {'at': 0, 'val': None}
+_browser_mem = {'at': 0, 'val': None}
+
+def _health_details():
+    h = {}
+    def add(key, fn):
+        try:
+            v = fn()
+            if v is not None:
+                h[key] = v
+        except Exception:
+            pass
+    now = time.time()
+    meminfo = {l.split(':')[0]: int(l.split()[1]) for l in _read('/proc/meminfo').splitlines() if ':' in l}
+    add('uptime_s',      lambda: int(float(_read('/proc/uptime').split()[0])))
+    add('page_age',      lambda: int(now - _page_seen) if _page_seen else None)
+    add('server_up_s',   lambda: int(now - _STARTED))
+    add('throttled',     _throttled)
+    add('swap_used_mb',  lambda: (meminfo['SwapTotal'] - meminfo['SwapFree']) // 1024)
+    add('card_write_mb', lambda: int(_read('/sys/block/mmcblk0/stat').split()[6]) * 512 // 1000000)
+    add('oom_kills',     lambda: next(int(l.split()[1]) for l in _read('/proc/vmstat').splitlines() if l.startswith('oom_kill ')))
+    add('fs_ro',         lambda: any(l.split()[1:2] == ['/'] and 'ro' in l.split()[3].split(',') for l in _read('/proc/mounts').splitlines()))
+    add('wifi_dbm',      lambda: next(int(float(l.split()[3])) for l in _read('/proc/net/wireless').splitlines() if l.strip().startswith('wlan0:')))
+    def browser_mb():   # proportional share (Pss), so memory the processes share counts once
+        kb = 0
+        for pid in os.listdir('/proc'):
+            if pid.isdigit() and _read(f'/proc/{pid}/comm').startswith(('chromium', 'WebKit')):
+                kb += next((int(l.split()[1]) for l in _read(f'/proc/{pid}/smaps_rollup').splitlines() if l.startswith('Pss:')), 0)
+        return kb // 1024
+    if now - _browser_mem['at'] > 300:   # the slow reading (~150 ms on a Pi 3B+): every 5 min
+        _browser_mem['at'] = now
+        try:
+            _browser_mem['val'] = browser_mb()
+        except Exception:
+            _browser_mem['val'] = None
+    if _browser_mem['val'] is not None:
+        h['browser_mb'] = _browser_mem['val']
+    def update():
+        u = json.loads(_read('/home/pi/.rangetrack_update_status') or 'null')
+        return {k: str(u.get(k, ''))[:80] for k in ('time', 'result', 'version', 'detail')} if isinstance(u, dict) else None
+    add('update', update)
+    if not _os_info:
+        rel = dict(l.split('=', 1) for l in _read('/etc/os-release').splitlines() if '=' in l)
+        _os_info.update(kernel=os.uname().release, arch=os.uname().machine,
+                        os=rel.get('VERSION_CODENAME', '').strip('"'))
+    h.update(_os_info)
+    if now - _freeze['at'] > 3600:
+        _freeze['at'] = now
+        try:
+            _freeze['val'] = _os_freeze()
+        except Exception:
+            _freeze['val'] = None
+    if _freeze['val']:
+        h['os_freeze'] = _freeze['val']
+    return h
+
 def _ping_relay():
     """Ping the DO relay every 60 seconds with health data."""
     _ts_ip = _get_tailscale_ip()
@@ -875,6 +968,7 @@ def _ping_relay():
                 'display_mode':    settings.get('display_mode', 'auto'),
                 'current_launch':  (_data_cache.get('launches') or [{}])[0].get('name', ''),
                 'current_t0':      (_data_cache.get('launches') or [{}])[0].get('t0', ''),
+                'health':          _health_details(),
             }, timeout=5)
         except Exception:
             pass

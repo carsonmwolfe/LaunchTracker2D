@@ -81,6 +81,7 @@ grep -q '^dtparam=watchdog=on' /boot/firmware/config.txt \
 sudo raspi-config nonint do_wifi_country "$WIFI_COUNTRY"
 bash "$PHASE2/install_wifi_watchdog.sh"
 bash "$PHASE2/install_monitor.sh"    # field logger: WiFi outage / router / power history in ~/rtmon
+bash "$PHASE2/install_os_settings.sh"   # hold kernel/firmware/browser, no daily apt downloads, SD journal every 60 s
 
 # 9. FEWER SD WRITES (top cause of corruption): no swap; logs + tmp in RAM
 sudo systemctl disable --now dphys-swapfile 2>/dev/null || true

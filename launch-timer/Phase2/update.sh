@@ -194,6 +194,13 @@ MON_INSTALLER="$REPO_DIR/launch-timer/Phase2/install_monitor.sh"
 SCREEN_RATE="$REPO_DIR/launch-timer/Phase2/display_rate.sh"
 [ -f "$SCREEN_RATE" ] && bash "$SCREEN_RATE" 2>&1 | sed "s/^/$LOG_PREFIX /"
 
+# ── OS settings ────────────────────────────────────────────────────────────────
+# Holds the kernel, firmware and browser at their tested versions, turns off the
+# daily package-list downloads, and writes the SD card's journal less often (see
+# install_os_settings.sh). Every hourly check, like the installers above.
+OS_INSTALLER="$REPO_DIR/launch-timer/Phase2/install_os_settings.sh"
+[ -f "$OS_INSTALLER" ] && bash "$OS_INSTALLER" 2>&1 | sed "s/^/$LOG_PREFIX /"
+
 # ── Sanity checks ──────────────────────────────────────────────────────────────
 
 if [ ! -d "$REPO_DIR/.git" ]; then
@@ -283,6 +290,7 @@ cp "$REPO_DIR/launch-timer/Phase2/settings.json" "$RT_TMP/rangetrack_settings.ba
 echo "$FROM $REMOTE" > "$PENDING"
 git reset --hard "origin/$BRANCH"
 RESET_EXIT=$?
+sync   # the SD card journal is written every 60 s; make the new files safe from a power cut now
 
 if [ $RESET_EXIT -ne 0 ]; then
     echo "$LOG_PREFIX ERROR: git reset --hard failed (exit $RESET_EXIT) — aborting"
@@ -410,7 +418,7 @@ echo "$LOG_PREFIX WiFi reliability applied to saved profiles (powersave off, inf
 # Ensure Tailscale restarts after failure and waits for NetworkManager
 # (tailscaled starts before WiFi is connected at boot and fails silently)
 TAILSCALE_OVERRIDE="/etc/systemd/system/tailscaled.service.d/rangetrack.conf"
-if [ ! -f "$TAILSCALE_OVERRIDE" ] || ! grep -q "network-online" "$TAILSCALE_OVERRIDE" 2>/dev/null; then
+if [ ! -f "$TAILSCALE_OVERRIDE" ] || ! grep -q "NetworkManager-wait-online" "$TAILSCALE_OVERRIDE" 2>/dev/null; then
     sudo mkdir -p "$(dirname "$TAILSCALE_OVERRIDE")"
     printf '[Unit]\nAfter=NetworkManager-wait-online.service\nWants=NetworkManager-wait-online.service\n\n[Service]\nRestart=on-failure\nRestartSec=10s\n' | sudo tee "$TAILSCALE_OVERRIDE" > /dev/null
     sudo systemctl daemon-reload
