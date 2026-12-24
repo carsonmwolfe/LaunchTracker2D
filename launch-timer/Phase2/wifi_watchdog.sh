@@ -22,28 +22,26 @@
 # resets, while the same Pi joined other networks at once. Every earlier outage
 # like this had cleared on the first attempt after hours with nothing retrying
 # (NetworkManager had given up); this one, retried every few minutes, never did.
-# So after 20 minutes this stops trying for a while, and also tries the network
-# with settings the Pi doesn't normally need. Which one worked is logged, and the
-# driver's own reason for a failure is saved, so the next outage explains itself.
+# That outage turned out to be the touchscreen's radio noise on the channel the
+# router had moved to (see display_rate.sh). After reviewing every field outage
+# since October, the steps that never fixed one (WiFi off/on, PMF off, another
+# MAC address, the chip's other firmware, pausing all attempts) were removed on
+# 2026-12-22. The driver's own reason for a failure is still saved, so the next
+# outage explains itself.
 #
 # What it does, only while WiFi is disconnected with nothing in progress:
 #   every run (after a grace run)  connect the best saved network in range, a
 #                                  manual activation that NetworkManager allows
-#                                  even for a blocked network
-#   after 3 failed rounds          switch WiFi off for a minute and back on, so
-#                                  the router drops its record of the Pi (<= 1 per 30 min)
+#                                  even for a blocked network; after 20 min
+#                                  offline, every 3rd run (NetworkManager's own
+#                                  retries keep going in between)
 #   after 6 failed rounds          reset the WiFi chip: reload its driver, which
-#                                  reloads the firmware, then restart NetworkManager
-#                                  (<= 1 per hour)
-#   after 20 minutes offline       connect the best network with PMF off, then also
-#                                  with a different MAC address (in memory only), then
-#                                  stop all attempts for 15 min and try again; then
-#                                  30 min, then every 60 min
-#   after 1 hour offline           switch the WiFi chip to its other firmware
-#   (network in range, every       (standard <-> minimal) and reset it; the switch
-#   attempt failing)               stays, so whichever connects is kept (<= 1 per 3 hours)
+#   with a saved network in range  reloads the firmware, then restart NetworkManager
+#                                  (<= 1 per hour, <= 3 per outage)
 #   at most every 30 minutes       save the driver's reason for one connect attempt
 #                                  to /home/pi/wifi_diag.log
+# A router that's off (no saved network in range) is only waited for: resetting
+# the Pi's side can't bring it back.
 #
 # And while WiFi shows connected but nothing gets through, not even to the router.
 # On 2026-11-28 a field unit sat like that for 90 minutes ("No route to host" to
@@ -51,10 +49,18 @@
 # wait for a disconnect. A router that ignores ping still answers ARP, and an
 # internet outage leaves the router answering, so neither counts as cut off.
 #   cut off ~5 min (3 runs)        reconnect the network in use
-#   cut off ~11 min (6 runs)       reset the WiFi chip (<= 1 per hour, shared with above)
-#   cut off 20 min                 restart the Pi (<= 1 per 6 hours; what fixed it then)
-# Apart from that restart it never reboots, and it never touches a connection
-# that's passing traffic.
+#   cut off ~9 min (5 runs)        reset the WiFi chip (<= 1 per hour, shared with above)
+#   cut off 15 min                 restart the Pi (the one step that fixed it then)
+#
+# Restarting the Pi is the last step on every path: cut off 15 min; offline
+# 2 hours with a saved network in range and every attempt failing; stuck
+# connecting or WiFi unavailable 2 hours; the chip didn't come back after a
+# reset; NetworkManager not answering (restarted after 4 min, the Pi after 12).
+# At most one restart per 6 hours and two per outage, never during an update,
+# and not when the Pi is online over another connection (Ethernet).
+#
+# It stands down completely while someone is using the WiFi screen (and for
+# 10 min after), and never touches a connection that's passing traffic.
 #
 #   --dry-run   print the state and what it would do; change nothing
 
@@ -71,28 +77,19 @@ SYS_MODULE="${WATCHDOG_SYS_MODULE:-/sys/module}"
 SYS_NET="${WATCHDOG_SYS_NET:-/sys/class/net}"
 
 GRACE_RUNS=2              # disconnected this many runs in a row before acting (NM gets first try)
-RADIO_CYCLE_AFTER=3       # failed reconnect rounds before switching WiFi off for a minute
 CHIP_RESET_AFTER=6        # failed reconnect rounds before resetting the WiFi chip
 MAX_CONNECTING_RUNS=8     # ~16 min stuck "connecting" counts as wedged -> chip reset
 MAX_UNAVAILABLE_RUNS=5    # wlan0 missing/unavailable this long -> chip reset
-RADIO_OFF_SECS=60         # long enough for the router to forget the Pi
-RADIO_CYCLE_MIN_GAP=1800  # seconds between WiFi off/on cycles
 CHIP_RESET_MIN_GAP=3600   # seconds between chip resets
+MAX_CHIP_RESETS=3         # chip resets per outage (offline, connecting or unavailable)
 MAX_CANDIDATES=3          # networks tried per round (each waits up to 45s)
-BREAK_AFTER_SECS=1200     # offline this long with every round failing -> start taking breaks
-BREAK_MINS="15 30 60"     # length of each break from trying, in minutes; the last repeats
+SLOW_AFTER_SECS=1200      # offline this long -> reconnect only every SLOW_EVERY runs
+SLOW_EVERY=3
 # Debug bits for the WiFi driver (EVENT|CONN): it then logs the firmware's own
 # status for each connect, which it otherwise throws away when reporting
 # "status 16": 1 = refused (reason = the router's 802.11 code), 2 = no answer,
 # 3 = network not found, 5 = frames not acknowledged.
 FW_DEBUG_LEVEL=0x8400
-# The chip has two firmwares, chosen with update-alternatives: "standard" and
-# "minimal" (leaves out fast roaming and newer WPA3 options). A Pi that sees its
-# network but can't join it for an hour tries the other one, in case the router
-# won't accept something the current one does.
-FW_ALT="${WATCHDOG_FW_ALT:-cyfmac43455-sdio.bin}"
-FW_SWAP_AFTER_SECS=3600   # offline this long, network in range, every attempt failing
-FW_SWAP_MIN_GAP=10800     # seconds between firmware switches
 DIAG_MIN_GAP=1800         # seconds between saved driver logs
 # The Pi 3B+ WiFi driver. A vendor module sits on top of brcmfmac and must be
 # unloaded first; loading brcmfmac normally brings it back by itself. Which one
@@ -103,13 +100,22 @@ CHIP_DRIVER=brcmfmac
 CHIP_DRIVER_ADDONS="brcmfmac_wcc brcmfmac_cyw brcmfmac_bca"
 # Connected but cut off (see the top)
 CUTOFF_RECONNECT_AFTER=3      # cut-off runs before reconnecting
-CUTOFF_CHIP_RESET_AFTER=6     # cut-off runs before resetting the WiFi chip
-CUTOFF_REBOOT_AFTER_SECS=1200 # cut off this long -> restart the Pi
-CUTOFF_REBOOT_MIN_GAP=21600   # seconds between such restarts
-REBOOT_STAMP="${WATCHDOG_REBOOT_STAMP:-/home/pi/wifi_watchdog.last_restart}"  # SD card: outlives the restart
+CUTOFF_CHIP_RESET_AFTER=5     # cut-off runs before resetting the WiFi chip
+CUTOFF_REBOOT_AFTER_SECS=900  # cut off this long -> restart the Pi
+CUTOFF_REBOOT_MIN_GAP=21600   # seconds between restarts (every path)
+MAX_RESTARTS=2                # restarts per outage (every path; the count is kept on the SD card)
+REBOOT_STAMP="${WATCHDOG_REBOOT_STAMP:-/home/pi/wifi_watchdog.last_restart}"  # "<epoch> <restarts this outage>", SD card: outlives the restart
 REBOOT_CMD="${WATCHDOG_REBOOT_CMD:-systemctl reboot}"
 WIFI_DEBUGFS="${WATCHDOG_DEBUGFS:-/sys/kernel/debug/ieee80211/phy0}"   # brcmfmac's bus counters
-
+# Restarting the Pi, the last step (limited by CUTOFF_REBOOT_MIN_GAP, shared by every path)
+OFFLINE_RESTART_AFTER_SECS=7200   # offline this long, every attempt failing -> restart
+NM_RESTART_AFTER=2                # runs NetworkManager hasn't answered -> restart it
+NM_RESTART_MIN_GAP=1800           # seconds between NetworkManager restarts
+NM_REBOOT_AFTER=6                 # runs (~12 min) still not answering -> restart the Pi
+RESTART_NOTE_GAP=1800             # "not again yet" at most this often
+# server.py writes the time here whenever the WiFi screen is used (memory, not SD)
+WIFI_SCREEN_STAMP="${WATCHDOG_WIFI_UI:-/dev/shm/rangetrack-wifi-screen}"
+WIFI_SCREEN_BUSY_SECS=600         # used this recently -> stand down
 DRY_RUN=0; kick_tried=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
 
@@ -137,7 +143,7 @@ run_limited() {
 unescape() { sed -e 's/\\:/:/g' -e 's/\\\\/\\/g'; }
 
 # ── State (key=value lines; parsed, never sourced, so a corrupt file can't run code)
-STATE_KEYS="offline_runs failed_kicks connecting_runs unavailable_runs offline_since last_radio_cycle last_chip_reset break_until breaks last_diag fw_debug_on last_fw_swap cutoff_runs cutoff_since"
+STATE_KEYS="offline_runs failed_kicks connecting_runs unavailable_runs offline_since last_chip_reset chip_resets none_in_range last_diag fw_debug_on cutoff_runs cutoff_since nm_dead_runs last_nm_restart last_restart_note"
 for k in $STATE_KEYS; do eval "$k=0"; done
 load_state() {
     [ -f "$STATE_FILE" ] || return
@@ -241,9 +247,11 @@ kick() {
     fi
     list=$(candidates)
     if [ -z "$list" ]; then
-        log "offline: no saved network in range"
+        [ "$none_in_range" -eq 0 ] && log "offline: no saved network in range (waiting for it)"
+        none_in_range=1
         return 1
     fi
+    none_in_range=0
     while IFS="$(printf '\t')" read -r prio _used uuid name; do
         [ -n "$uuid" ] || continue
         [ "$tried" -ge "$MAX_CANDIDATES" ] && break
@@ -271,91 +279,6 @@ EOF
     return 1
 }
 
-# variant <uuid> <name> <description> <property> <value>: change the profile in
-# memory only (NetworkManager forgets it when it restarts), then connect.
-variant() {
-    local uuid="$1" name="$2" what="$3" out
-    shift 3
-    log "offline: connecting \"$name\" with $what"
-    if ! run_limited 15 nmcli connection modify --temporary uuid "$uuid" "$@" >/dev/null 2>&1; then
-        log "  could not change the profile"
-        return 1
-    fi
-    if out=$(run_limited 60 nmcli --wait 45 connection up uuid "$uuid" 2>&1); then
-        log "connected to \"$name\" with $what (kept until NetworkManager restarts)"
-        return 0
-    fi
-    log "  failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-160)"
-    return 1
-}
-
-# The best network again, with settings this Pi doesn't normally need:
-#   PMF off            rules out the router offering management-frame protection
-#                      in a way this chip mishandles
-#   + a different MAC  gets past a router that has stopped answering this Pi's
-#                      own address ("stable": the same substitute every time)
-# Keeps whichever connects. If neither does, puts the profile back as it was.
-try_variants() {
-    local best uuid name km old_pmf old_mac
-    best=$(candidates | head -n 1)
-    uuid=$(printf '%s\n' "$best" | cut -f3)
-    name=$(printf '%s\n' "$best" | cut -f4)
-    [ -n "$uuid" ] || return 1
-    km=$(prop "$uuid" 802-11-wireless-security.key-mgmt)
-    if [ "$DRY_RUN" -eq 1 ]; then
-        [ "$km" = "wpa-psk" ] && log "would connect: \"$name\" with PMF off"
-        log "would connect: \"$name\" with a different MAC address"
-        return 1
-    fi
-    old_mac=$(prop "$uuid" 802-11-wireless.cloned-mac-address)
-    if [ "$km" = "wpa-psk" ]; then
-        old_pmf=$(prop "$uuid" 802-11-wireless-security.pmf)
-        variant "$uuid" "$name" "PMF off" 802-11-wireless-security.pmf disable && return 0
-    fi
-    variant "$uuid" "$name" "a different MAC address" 802-11-wireless.cloned-mac-address stable && return 0
-    if [ "$km" = "wpa-psk" ]; then
-        run_limited 15 nmcli connection modify --temporary uuid "$uuid" \
-            802-11-wireless-security.pmf "${old_pmf:-0}" 802-11-wireless.cloned-mac-address "$old_mac" >/dev/null 2>&1
-    else
-        run_limited 15 nmcli connection modify --temporary uuid "$uuid" \
-            802-11-wireless.cloned-mac-address "$old_mac" >/dev/null 2>&1
-    fi
-    return 1
-}
-
-# Stop every attempt for a while, NetworkManager's own included: the device's
-# autoconnect flag, which NetworkManager forgets when it restarts, so a break
-# can't outlive the watchdog. The WiFi screen can still connect during a break.
-start_break() {
-    local mins n=0 m
-    for m in $BREAK_MINS; do mins=$m; [ "$n" -eq "$breaks" ] && break; n=$((n + 1)); done
-    log "still offline after $(( (now - offline_since) / 60 )) min: not trying for $mins min (earlier outages like this cleared after a break)"
-    [ "$DRY_RUN" -eq 1 ] && return
-    breaks=$((breaks + 1))
-    break_until=$(( $(date +%s) + mins * 60 ))
-    save_state
-    run_limited 15 nmcli device set "$IFACE" autoconnect no >/dev/null 2>&1
-}
-end_break() {
-    break_until=0
-    [ "$DRY_RUN" -eq 1 ] && return
-    run_limited 15 nmcli device set "$IFACE" autoconnect yes >/dev/null 2>&1
-}
-
-# Switch WiFi off long enough for the router to drop its record of the Pi, then
-# back on: what a restart does to the link, without rebooting. If this run is
-# killed while the radio is off, the next run finds it off and turns it back on.
-radio_cycle() {
-    log "switching WiFi off for ${RADIO_OFF_SECS}s ($1)"
-    last_radio_cycle=$(date +%s)
-    save_state   # before the long part, so a run cut short still counts toward the limit
-    [ "$DRY_RUN" -eq 1 ] && return
-    run_limited 15 nmcli radio wifi off
-    sleep "$RADIO_OFF_SECS"
-    run_limited 15 nmcli radio wifi on
-    sleep 10
-}
-
 # Reload the WiFi driver, which reloads the chip's firmware: the part of a
 # restart that clears a chip stuck able to scan but not connect. Then restart
 # NetworkManager, which also clears its "wrong password" blocks.
@@ -374,7 +297,7 @@ chip_addons() {
 chip_reset() {
     local addons m i=0
     log "resetting the WiFi chip ($1)"
-    last_chip_reset=$(date +%s)
+    last_chip_reset=$(date +%s); chip_resets=$((chip_resets + 1))
     save_state   # before the long part, so a run cut short still counts toward the limit
     [ "$DRY_RUN" -eq 1 ] && return
     addons=$(chip_addons)
@@ -395,45 +318,11 @@ chip_reset() {
         log "  WiFi chip is back"
     else
         log "  WiFi chip did NOT come back after the reset; only a restart will recover it"
+        restart_pi "the WiFi chip didn't come back after a reset" "only a restart brings it back"
     fi
     rfkill unblock wifi 2>/dev/null
     systemctl restart NetworkManager
 }
-
-# The chip's other firmware, for a Pi that has seen its network but failed every
-# attempt to join it for an hour (a router that's off isn't a reason to switch).
-# update-alternatives keeps the choice, so the firmware that connects stays.
-try_firmware() {
-    local alts cur other label i=0
-    [ "$kick_tried" -gt 0 ] || return 1
-    [ $(( now - offline_since )) -ge "$FW_SWAP_AFTER_SECS" ] || return 1
-    due "$last_fw_swap" "$FW_SWAP_MIN_GAP" || return 1
-    alts=$(run_limited 10 update-alternatives --query "$FW_ALT" 2>/dev/null)
-    cur=$(printf '%s\n' "$alts" | sed -n 's/^Value: //p')
-    other=$(printf '%s\n' "$alts" | sed -n 's/^Alternative: //p' | grep -vxF -- "$cur" | head -n 1)
-    [ -n "$cur" ] && [ -n "$other" ] || return 1
-    label=$(fw_label "$other")
-    if [ "$DRY_RUN" -eq 1 ]; then
-        log "would switch the WiFi firmware to $label"
-        return 1
-    fi
-    log "still offline after $(( (now - offline_since) / 60 )) min: switching the WiFi firmware to $label (was $(fw_label "$cur"))"
-    last_fw_swap=$(date +%s)
-    save_state   # before the long part, so a run cut short still counts toward the limit
-    if ! run_limited 30 update-alternatives --set "$FW_ALT" "$other" >/dev/null 2>&1; then
-        log "  could not switch the firmware"
-        return 1
-    fi
-    chip_reset "to load the $label firmware"
-    # NetworkManager reconnects by itself after the reset when it can
-    while [ "$i" -lt 6 ] && [ "$(iface_state)" != connected ]; do sleep 5; i=$((i + 1)); done
-    if [ "$(iface_state)" = connected ] || kick; then
-        log "  connected on the $label firmware: keeping it"
-        return 0
-    fi
-    return 1
-}
-fw_label() { basename "$1" | sed -E 's/^.*-([a-z]+)\.bin$/\1/'; }
 
 # Is the connected network passing traffic? Yes if the router answers ping, or the
 # internet does, or (a router that ignores ping) the router answers a fresh ARP
@@ -556,10 +445,15 @@ cutoff_recheck() {   # cutoff_recheck <step>
     else log "  still no answer after $1"; fi
 }
 
+# The UUID of the connection active on the WiFi interface.
+active_uuid() {
+    run_limited 10 nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null \
+        | awk -F: -v d="$IFACE" '$2 == d { print $1; exit }'
+}
+
 cutoff_reconnect() {
     local uuid name out
-    uuid=$(run_limited 10 nmcli -t -f UUID,DEVICE connection show --active 2>/dev/null \
-        | awk -F: -v d="$IFACE" '$2 == d { print $1; exit }')
+    uuid=$(active_uuid)
     if [ -z "$uuid" ]; then
         log "  can't tell which network is in use: no reconnect"
         return
@@ -576,26 +470,84 @@ cutoff_reconnect() {
     fi
 }
 
-cutoff_restart() {
-    local last
-    last=$(cat "$REBOOT_STAMP" 2>/dev/null)
+# Was the WiFi screen used in the last 10 min? (server.py writes the time.)
+wifi_screen_busy() {
+    local t
+    t=$(cat "$WIFI_SCREEN_STAMP" 2>/dev/null)
+    case "$t" in ''|*[!0-9]*) return 1 ;; esac
+    [ $(( now - t )) -lt "$WIFI_SCREEN_BUSY_SECS" ]
+}
+
+# Online over another connection (Ethernet): sets other_dev.
+online_elsewhere() {
+    other_dev=$(run_limited 5 ip -4 route show default 2>/dev/null | awk -v w="$IFACE" '
+        $1 == "default" { for (i = 1; i < NF; i++) if ($i == "dev" && $(i + 1) != w) { print $(i + 1); exit } }')
+    [ -n "$other_dev" ] || return 1
+    run_limited 8 ping -c 1 -W 3 -q -I "$other_dev" 1.1.1.1 >/dev/null 2>&1
+}
+
+# The restart stamp: "<epoch of the last restart> <restarts this outage>".
+read_stamp() {
+    last=0; restarts=0
+    read -r last restarts < "$REBOOT_STAMP" 2>/dev/null
     case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    case "$restarts" in ''|*[!0-9]*) restarts=0 ;; esac
+}
+
+# restart_pi <situation> <what didn't help>: the last step on every path. At most
+# one per CUTOFF_REBOOT_MIN_GAP (6 h) and MAX_RESTARTS per outage, counted across
+# restarts by the stamp on the SD card; never during an update or while the WiFi
+# screen is in use; not when the Pi is online over another connection. Returns 1
+# if it doesn't restart; doesn't return if it does.
+restart_pi() {
+    local last restarts
+    read_stamp
+    if [ "$restarts" -ge "$MAX_RESTARTS" ]; then
+        if due "$last_restart_note" "$RESTART_NOTE_GAP"; then
+            log "$1; already restarted $restarts times for this outage, so no more restarts until it's back"
+            last_restart_note=$now
+        fi
+        return 1
+    fi
     if ! due "$last" "$CUTOFF_REBOOT_MIN_GAP"; then
-        # once every ~30 min, not every run
-        [ $(( cutoff_runs % 15 )) -eq 0 ] && log "still cut off after $1 min; restarted for this $(( (now - last) / 60 )) min ago, so not again yet"
-        return
+        if due "$last_restart_note" "$RESTART_NOTE_GAP"; then   # once every ~30 min, not every run
+            log "$1; the Pi was restarted $(( (now - last) / 60 )) min ago, so not again yet"
+            last_restart_note=$now
+        fi
+        return 1
     fi
     if pgrep -f update.sh >/dev/null 2>&1; then
-        log "still cut off after $1 min; an update is running, so the restart waits for the next run"
-        return
+        log "$1; an update is running, so the restart waits for the next run"
+        return 1
     fi
-    if [ "$DRY_RUN" -eq 1 ]; then log "would restart the Pi"; return; fi
-    log "still cut off after $1 min (reconnecting and resetting the chip didn't help): restarting the Pi"
-    echo "$now" > "$REBOOT_STAMP" 2>/dev/null
+    if wifi_screen_busy; then
+        log "$1; someone is using the WiFi screen, so the restart waits"
+        return 1
+    fi
+    if online_elsewhere; then
+        log "$1; the Pi is online over $other_dev, so no restart"
+        return 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then log "would restart the Pi"; return 1; fi
+    log "$1 ($2): restarting the Pi"
+    echo "$now $((restarts + 1))" > "$REBOOT_STAMP" 2>/dev/null
     cutoff_runs=0; cutoff_since=0
     save_state
     sync
     $REBOOT_CMD
+    exit 0   # systemctl reboot returns at once: don't carry on with the run
+}
+
+# Back online: the next outage gets its restarts again.
+outage_over() {
+    local last restarts
+    read_stamp
+    [ "$restarts" -gt 0 ] && [ "$DRY_RUN" -eq 0 ] && echo "$last 0" > "$REBOOT_STAMP" 2>/dev/null
+    return 0
+}
+
+cutoff_restart() {
+    restart_pi "still cut off after $1 min" "reconnecting and resetting the chip didn't help"
 }
 
 # Connected: is anything getting through? If not, the steps at the top, in order.
@@ -604,6 +556,7 @@ check_cutoff() {
         [ "$cutoff_since" -gt 0 ] && log "the network answers again (was cut off ~$(( (now - cutoff_since) / 60 )) min)"
         [ "$DRY_RUN" -eq 1 ] && log "the network answers"
         cutoff_runs=0; cutoff_since=0
+        outage_over
         return
     fi
     cutoff_runs=$((cutoff_runs + 1))
@@ -637,10 +590,39 @@ if [ "$fw_debug_on" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
     log "turned the WiFi driver's debug log back off (the last run was cut short)"
 fi
 
-if ! run_limited 15 nmcli -t general status >/dev/null 2>&1; then
-    log "NetworkManager not responding — leaving it to systemd"
+now=$(date +%s)
+
+# Someone is setting up WiFi on the screen: leave everything to them.
+if wifi_screen_busy; then
+    [ "$DRY_RUN" -eq 1 ] && log "the WiFi screen was used in the last 10 min: standing down"
     exit 0
 fi
+
+# Older versions paused NetworkManager's own retries for a while ("breaks") by
+# switching the device's autoconnect off; it stays off until NetworkManager
+# restarts. Switch it back on once.
+if [ "$DRY_RUN" -eq 0 ] && grep -q '^break_until=[1-9]' "$STATE_FILE" 2>/dev/null; then
+    run_limited 15 nmcli device set "$IFACE" autoconnect yes >/dev/null 2>&1
+    log "auto-connect switched back on (left off by an older version's pause)"
+fi
+
+if ! run_limited 15 nmcli -t general status >/dev/null 2>&1; then
+    # Hung or stopped. systemd restarts it only if it crashes, so restart it here,
+    # then the Pi if that doesn't help (or isn't allowed: then NetworkManager again).
+    nm_dead_runs=$((nm_dead_runs + 1))
+    log "NetworkManager not responding (run $nm_dead_runs)"
+    [ "$nm_dead_runs" -ge "$NM_REBOOT_AFTER" ] \
+        && restart_pi "NetworkManager not responding for ~$(( nm_dead_runs * 2 )) min" "restarting it didn't help"
+    if [ "$nm_dead_runs" -ge "$NM_RESTART_AFTER" ] && due "$last_nm_restart" "$NM_RESTART_MIN_GAP"; then
+        log "  restarting NetworkManager"
+        last_nm_restart=$now
+        save_state   # before the long part, so a run cut short still counts toward the limit
+        [ "$DRY_RUN" -eq 0 ] && run_limited 60 systemctl restart NetworkManager
+    fi
+    save_state
+    exit 0
+fi
+nm_dead_runs=0
 
 # Someone else (the WiFi screen, update.sh) is talking to NetworkManager: stand down.
 # Quick queries, like the field logger's every 5 min, are over within seconds, so
@@ -657,20 +639,16 @@ done
 
 state=$(iface_state)
 now=$(date +%s)
-[ "$DRY_RUN" -eq 1 ] && log "dry run: $IFACE is $state (offline_runs=$offline_runs failed_kicks=$failed_kicks breaks=$breaks)"
+[ "$DRY_RUN" -eq 1 ] && log "dry run: $IFACE is $state (offline_runs=$offline_runs failed_kicks=$failed_kicks chip_resets=$chip_resets)"
+
+offline_for() { [ $(( now - offline_since )) -ge "$1" ]; }
+chip_reset_allowed() { due "$last_chip_reset" "$CHIP_RESET_MIN_GAP" && [ "$chip_resets" -lt "$MAX_CHIP_RESETS" ]; }
 
 case "$state" in
     connected)
-        if [ "$offline_since" -gt 0 ]; then
-            if [ "$breaks" -gt 0 ]; then
-                log "back online (offline ~$(( (now - offline_since) / 60 )) min, after $breaks break(s) from trying)"
-            else
-                log "back online (offline ~$(( (now - offline_since) / 60 )) min)"
-            fi
-        fi
-        # e.g. connected from the WiFi screen during a break
-        if [ "$break_until" -gt 0 ] || [ "$breaks" -gt 0 ]; then end_break; fi
-        offline_runs=0; failed_kicks=0; connecting_runs=0; unavailable_runs=0; offline_since=0; breaks=0
+        [ "$offline_since" -gt 0 ] && log "back online (offline ~$(( (now - offline_since) / 60 )) min)"
+        offline_runs=0; failed_kicks=0; connecting_runs=0; unavailable_runs=0; offline_since=0
+        chip_resets=0; none_in_range=0
         if [ "$DRY_RUN" -eq 1 ]; then
             log "connected. If it went offline, it would try:"
             kick
@@ -680,46 +658,34 @@ case "$state" in
     connecting)
         connecting_runs=$((connecting_runs + 1)); unavailable_runs=0
         [ "$offline_since" -eq 0 ] && offline_since=$now
-        if [ "$connecting_runs" -ge "$MAX_CONNECTING_RUNS" ] && due "$last_chip_reset" "$CHIP_RESET_MIN_GAP"; then
+        if [ "$connecting_runs" -ge "$MAX_CONNECTING_RUNS" ] && chip_reset_allowed; then
             chip_reset "stuck connecting for $connecting_runs runs"
             connecting_runs=0
+        elif offline_for "$OFFLINE_RESTART_AFTER_SECS"; then
+            restart_pi "stuck connecting for $(( (now - offline_since) / 60 )) min" "chip resets didn't help"
         fi
         ;;
     disconnected)
         connecting_runs=0; unavailable_runs=0
         offline_runs=$((offline_runs + 1))
         [ "$offline_since" -eq 0 ] && offline_since=$now
-        if [ "$break_until" -gt "$now" ]; then
-            # On a break: no attempts. Re-assert in case NetworkManager restarted.
-            if [ "$DRY_RUN" -eq 1 ]; then
-                log "on a break from trying: $(( (break_until - now + 59) / 60 )) min left"
-            else
-                run_limited 15 nmcli device set "$IFACE" autoconnect no >/dev/null 2>&1
+        if [ "$DRY_RUN" -eq 0 ] && [ "$offline_runs" -lt "$GRACE_RUNS" ]; then
+            :   # NetworkManager gets the first try
+        elif [ "$DRY_RUN" -eq 0 ] && offline_for "$SLOW_AFTER_SECS" && [ $(( offline_runs % SLOW_EVERY )) -ne 0 ]; then
+            :   # a long outage: only every SLOW_EVERY-th run (NetworkManager keeps trying)
+        elif kick; then
+            [ "$DRY_RUN" -eq 0 ] && failed_kicks=0
+        elif [ "$kick_tried" -gt 0 ]; then
+            # A saved network is in range, but every attempt failed
+            failed_kicks=$((failed_kicks + 1))
+            if offline_for "$OFFLINE_RESTART_AFTER_SECS"; then
+                restart_pi "offline $(( (now - offline_since) / 60 )) min with a saved network in range" \
+                           "reconnecting and chip resets didn't help"
+            elif [ "$failed_kicks" -ge "$CHIP_RESET_AFTER" ] && chip_reset_allowed; then
+                chip_reset "$failed_kicks reconnect rounds failed"
+                failed_kicks=0
             fi
-        elif [ "$break_until" -gt 0 ]; then
-            end_break
-            log "break over: trying again"
-            if kick || try_variants || try_firmware; then
-                [ "$DRY_RUN" -eq 0 ] && failed_kicks=0
-            elif [ "$kick_tried" -gt 0 ]; then
-                start_break
-            fi   # nothing saved in range: back to checking every run, no break
-        elif [ "$offline_runs" -ge "$GRACE_RUNS" ] || [ "$DRY_RUN" -eq 1 ]; then
-            if kick; then
-                [ "$DRY_RUN" -eq 0 ] && failed_kicks=0
-            else
-                failed_kicks=$((failed_kicks + 1))
-                if [ $(( now - offline_since )) -ge "$BREAK_AFTER_SECS" ] && [ "$kick_tried" -gt 0 ]; then
-                    try_variants || try_firmware || start_break
-                elif [ "$failed_kicks" -ge "$CHIP_RESET_AFTER" ] && due "$last_chip_reset" "$CHIP_RESET_MIN_GAP"; then
-                    chip_reset "$failed_kicks reconnect rounds failed"
-                    failed_kicks=0
-                elif [ "$failed_kicks" -ge "$RADIO_CYCLE_AFTER" ] && due "$last_radio_cycle" "$RADIO_CYCLE_MIN_GAP"; then
-                    radio_cycle "$failed_kicks reconnect rounds failed"
-                    kick && failed_kicks=0
-                fi
-            fi
-        fi
+        fi   # nothing saved in range: wait for it (nothing on the Pi's side to reset)
         ;;
     unavailable)
         unavailable_runs=$((unavailable_runs + 1))
@@ -729,9 +695,11 @@ case "$state" in
         if [ "$(run_limited 10 nmcli radio wifi 2>/dev/null)" = "disabled" ]; then
             log "WiFi radio was switched off — turning it on"
             [ "$DRY_RUN" -eq 0 ] && run_limited 10 nmcli radio wifi on
-        elif [ "$unavailable_runs" -ge "$MAX_UNAVAILABLE_RUNS" ] && due "$last_chip_reset" "$CHIP_RESET_MIN_GAP"; then
+        elif [ "$unavailable_runs" -ge "$MAX_UNAVAILABLE_RUNS" ] && chip_reset_allowed; then
             chip_reset "$IFACE unavailable for $unavailable_runs runs"
             unavailable_runs=0
+        elif offline_for "$OFFLINE_RESTART_AFTER_SECS"; then
+            restart_pi "WiFi unavailable for $(( (now - offline_since) / 60 )) min" "chip resets didn't help"
         fi
         ;;
 esac

@@ -91,10 +91,22 @@ setrate() {   # setrate <hz> <table|other> <reason>
 }
 recent_change() { [[ "$LAST_AT" =~ ^[0-9]+$ ]] && [ $((NOW - LAST_AT)) -lt "$MIN_GAP" ]; }
 link_ok() {   # the router answers (or the internet does); no default route: nothing to test
-    local gw
+    local gw i
     gw=$(ip -4 route show default dev wlan0 2>/dev/null | awk '{print $3; exit}')
-    [ -z "$gw" ] || timeout 5 ping -c 2 -W 1 -q "$gw" >/dev/null 2>&1 \
-        || timeout 5 ping -c 1 -W 3 -q 1.1.1.1 >/dev/null 2>&1
+    [ -n "$gw" ] || return 0
+    timeout 5 ping -c 2 -W 1 -q "$gw" >/dev/null 2>&1 && return 0
+    timeout 5 ping -c 1 -W 3 -q 1.1.1.1 >/dev/null 2>&1 && return 0
+    # A router that ignores ping still answers ARP (guest and office networks often
+    # block both pings). Without root the entry can't be flushed, so only a fresh
+    # confirmation counts; the kernel takes a few seconds to re-check a stale one.
+    for i in 1 2 3 4; do
+        case "$(ip neigh show to "$gw" dev wlan0 2>/dev/null)" in
+            *REACHABLE*)                return 0 ;;
+            *FAILED*|*INCOMPLETE*|"")   return 1 ;;
+        esac
+        sleep 2
+    done
+    return 1
 }
 
 # ── WiFi screen: about to connect to a network on channel N ─────────────────────
@@ -199,7 +211,10 @@ echo "$NOW" > "$TROUBLE" 2>/dev/null
 # Try that network now rather than waiting for NetworkManager's next retry (it
 # backs off for minutes after repeated failures). Only the profile chosen above,
 # which is set to auto-connect anyway.
-if [ -n "${TARGET_UUID:-}" ]; then
+# Not while someone is setting up WiFi on the screen (server.py writes the time).
+WIFI_SCREEN_STAMP="${DR_WIFI_UI:-/dev/shm/rangetrack-wifi-screen}"
+UI=$(cat "$WIFI_SCREEN_STAMP" 2>/dev/null); case "$UI" in ''|*[!0-9]*) UI=0 ;; esac
+if [ -n "${TARGET_UUID:-}" ] && [ $(( NOW - UI )) -ge 600 ]; then
     ( timeout 60 sudo -n nmcli connection up uuid "$TARGET_UUID" >/dev/null 2>&1 & )
 fi
 exit 0

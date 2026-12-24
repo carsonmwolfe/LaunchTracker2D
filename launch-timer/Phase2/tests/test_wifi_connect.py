@@ -19,7 +19,8 @@ PHASE2 = HERE.parent
 
 _src = (PHASE2 / 'server.py').read_text()
 _want = {'_WIFI_BAD_KEY_MARKERS', '_WIFI_NO_CONNECT_MARKERS', '_classify_wifi_failure',
-         '_wifi_log_since', '_screen_rate_for', 'wifi_connect'}
+         '_wifi_log_since', '_screen_rate_for', 'wifi_connect',
+         'WIFI_SCREEN_STAMP', '_wifi_screen_used'}
 _nodes = [n for n in ast.parse(_src).body
           if (isinstance(n, ast.Assign) and any(getattr(t, 'id', None) in _want for t in n.targets))
           or (isinstance(n, ast.FunctionDef) and n.name in _want)]

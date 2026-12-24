@@ -115,24 +115,11 @@ def _summary(o, end=None, how=''):
 def _watchdog_action(msg):
     """Short form of a watchdog log line worth listing, or None."""
     if msg.startswith('offline: connecting'):
-        if ' with PMF off' in msg:
-            return 'tried PMF off'
-        if ' with a different MAC address' in msg:
-            return 'tried a different MAC'
         return 'reconnect'
-    m = re.match(r'connected to ".*"( with (.*?))?( \(kept.*)?$', msg)
-    if m:
-        return f'connected with {m.group(2)}' if m.group(2) else 'connected'
-    if msg.startswith('switching WiFi off'):
-        return 'WiFi off/on'
+    if msg.startswith('connected to "'):
+        return 'connected'
     if msg.startswith('resetting the WiFi chip'):
         return 'chip reset'
-    m = re.search(r'switching the WiFi firmware to (\w+)', msg)
-    if m:
-        return f'switched to the {m.group(1)} firmware'
-    m = re.search(r'not trying for (\d+) min', msg)
-    if m:
-        return f'{m.group(1)}-min break'
     return None
 
 
@@ -195,9 +182,8 @@ def track_outages(state, journal_lines, watchdog_lines, boot_id=None, now=None):
         elif 'CTRL-EVENT-CONNECTED' in line:
             if o is not None:
                 _take(o, wd, ts)
-                conn = [a for a in o['watchdog'] if a.startswith('connected')]
-                if conn:
-                    how = 'back: the watchdog reconnected it' + conn[-1][len('connected'):]
+                if 'connected' in o['watchdog']:
+                    how = 'back: the watchdog reconnected it'
                 elif o['watchdog']:
                     how = 'back after the watchdog stepped in'
                 else:

@@ -884,6 +884,19 @@ _os_info = {}
 _freeze = {'at': 0, 'val': None}
 _browser_mem = {'at': 0, 'val': None}
 
+def _wifi_fw():
+    """WiFi firmware package + variant, e.g. '1:20250410-2+rpt1 standard'.
+    One firmware release (+rpt3, 7.45.286) left Pi 3B+ units unable to rejoin."""
+    try:
+        ver = subprocess.run(['dpkg-query', '-W', '-f', '${Version}', 'firmware-brcm80211'],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        ver = ''
+    real = os.path.realpath('/lib/firmware/cypress/cyfmac43455-sdio.bin')
+    variant = next((v for v in ('standard', 'minimal') if v in os.path.basename(real)), '')
+    return f'{ver} {variant}'.strip()[:60]
+
+
 def _health_details():
     h = {}
     def add(key, fn):
@@ -925,7 +938,7 @@ def _health_details():
     if not _os_info:
         rel = dict(l.split('=', 1) for l in _read('/etc/os-release').splitlines() if '=' in l)
         _os_info.update(kernel=os.uname().release, arch=os.uname().machine,
-                        os=rel.get('VERSION_CODENAME', '').strip('"'))
+                        os=rel.get('VERSION_CODENAME', '').strip('"'), wifi_fw=_wifi_fw())
     h.update(_os_info)
     if now - _freeze['at'] > 3600:
         _freeze['at'] = now
@@ -1145,8 +1158,21 @@ def launches_page():
 def settings_page():
     return send_from_directory(os.path.join(BASE_DIR, 'static'), 'settings.html')
 
+# The WiFi watchdog (wifi_watchdog.sh) won't restart the Pi or switch WiFi bands
+# while someone is using the WiFi screen: it reads the time written here.
+# /dev/shm is memory, so this never writes to the SD card.
+WIFI_SCREEN_STAMP = '/dev/shm/rangetrack-wifi-screen'
+
+def _wifi_screen_used():
+    try:
+        with open(WIFI_SCREEN_STAMP, 'w') as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        pass
+
 @app.route('/wifi')
 def wifi_page():
+    _wifi_screen_used()
     return send_from_directory(os.path.join(BASE_DIR, 'static'), 'wifi.html')
 
 @app.route('/positioner')
@@ -1510,6 +1536,7 @@ def _wlog(msg):
 
 @app.route('/api/wifi/scan')
 def wifi_scan():
+    _wifi_screen_used()
     # nmcli with --rescan yes forces a fresh scan and returns ALL nearby networks.
     # (The old libnm request_scan path only returned the currently-connected AP.)
     try:
@@ -1671,6 +1698,7 @@ def wifi_cutoff_test_stop():
 @app.route('/api/wifi/restart', methods=['POST'])
 def wifi_restart():
     """Restart NetworkManager — clears stuck state without full reboot."""
+    _wifi_screen_used()
     try:
         subprocess.run(['sudo', 'systemctl', 'restart', 'NetworkManager'],
                        timeout=15, check=True)
@@ -1745,6 +1773,7 @@ def _screen_rate_for(ssid):
 
 @app.route('/api/wifi/connect', methods=['POST'])
 def wifi_connect():
+    _wifi_screen_used()
     data      = request.get_json() or {}
     ssid      = data.get('ssid', '')
     password  = data.get('password', '')
@@ -1893,6 +1922,7 @@ def wifi_connect():
 @app.route('/api/wifi/forget', methods=['POST'])
 def wifi_forget():
     """Delete a saved network profile so it can be re-added fresh (test/retry)."""
+    _wifi_screen_used()
     data = request.get_json() or {}
     ssid = data.get('ssid', '')
     if not ssid:

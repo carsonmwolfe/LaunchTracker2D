@@ -43,7 +43,7 @@ class Outages(unittest.TestCase):
                                 'the router disconnected the Pi (reason 1: unspecified) | '
                                 '5 tries, 4 refused (fast, 0.06–0.09s) | back by itself'])
 
-    def test_long_outage_watchdog_and_different_mac(self):
+    def test_long_outage_watchdog_reconnects(self):
         state = {'connected': True, 'last': {'bssid': AP, 'ssid': 'HomeNet', 'freq': '2437'}}
         lines = [j('21:41:37.000000', f'CTRL-EVENT-DISCONNECTED bssid={AP} reason=0 locally_generated=1')]
         lines += tries('21:47:00.000000', '21:47:00.350000')
@@ -51,11 +51,10 @@ class Outages(unittest.TestCase):
         lines += connected('22:20:00.000000')
         wd = ['[2026-11-14 21:49:00] offline: connecting "HomeNet" (priority 0)\n',
               '[2026-11-14 21:51:00] offline: connecting "HomeNet" (priority 0)\n',
-              '[2026-11-14 22:01:00] offline: connecting "HomeNet" with PMF off\n',
-              '[2026-11-14 22:02:00] offline: connecting "HomeNet" with a different MAC address\n',
-              '[2026-11-14 22:03:00] still offline after 21 min: not trying for 15 min (earlier outages like this cleared after a break)\n',
+              '[2026-11-14 22:01:00] resetting the WiFi chip (6 reconnect rounds failed)\n',
+              '[2026-11-14 22:02:00] offline: no saved network in range (waiting for it)\n',   # not listed
               # logged once NetworkManager is done, a few seconds after wpa_supplicant's CONNECTED
-              '[2026-11-14 22:20:03] connected to "HomeNet" with a different MAC address (kept until NetworkManager restarts)\n',
+              '[2026-11-14 22:20:03] connected to "HomeNet"\n',
               '[2026-11-14 23:00:00] offline: connecting "HomeNet" (priority 0)\n']   # after: not counted
         done, o = ml.track_outages(state, lines, wd)
         self.assertEqual(len(done), 1, done)
@@ -63,8 +62,8 @@ class Outages(unittest.TestCase):
         self.assertIn('21:41:37 → 22:20:00 (38m23s)', line)
         self.assertIn("lost the router's signal", line)
         self.assertIn('3 tries, 2 refused (slow, 0.35–0.40s)', line)
-        self.assertIn('watchdog: reconnect x2; tried PMF off; tried a different MAC; 15-min break | ', line)
-        self.assertTrue(line.endswith('back: the watchdog reconnected it with a different MAC address'), line)
+        self.assertIn('watchdog: reconnect x2; chip reset | ', line)
+        self.assertTrue(line.endswith('back: the watchdog reconnected it'), line)
 
     def test_outage_spanning_runs_shows_progress_then_closes(self):
         state = {'connected': True, 'last': {'bssid': AP, 'ssid': 'HomeNet', 'freq': '2437'}}
@@ -119,18 +118,6 @@ class Outages(unittest.TestCase):
         wd.append('[2026-11-14 17:06:35] connected to "HomeNet"')
         done, _ = ml.track_outages(state, connected('17:06:34.129772'), wd)
         self.assertIn('| watchdog: reconnect | back: the watchdog reconnected it', done[0])
-
-    def test_firmware_switch_is_listed(self):
-        state = {'connected': True, 'last': {'bssid': AP, 'ssid': 'HomeNet', 'freq': '2437'}}
-        lines = [j('10:00:00.000000', f'CTRL-EVENT-DISCONNECTED bssid={AP} reason=0 locally_generated=1')]
-        lines += connected('11:12:00.000000')
-        wd = ['[2026-11-14 11:10:00] still offline after 70 min: switching the WiFi firmware to minimal (was standard)',
-              '[2026-11-14 11:10:01] resetting the WiFi chip (to load the minimal firmware)',
-              '[2026-11-14 11:11:00] offline: connecting "HomeNet" (priority 0)',
-              '[2026-11-14 11:12:03] connected to "HomeNet"',
-              '[2026-11-14 11:12:03]   connected on the minimal firmware: keeping it']
-        done, _ = ml.track_outages(state, lines, wd)
-        self.assertIn('| watchdog: switched to the minimal firmware; chip reset; reconnect | back: the watchdog reconnected it', done[0])
 
     def test_clock_set_backwards_shows_no_negative_duration(self):
         self.assertEqual(ml._dur(-5), '?')

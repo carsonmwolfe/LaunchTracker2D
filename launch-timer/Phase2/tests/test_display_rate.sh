@@ -27,10 +27,11 @@ case "$*" in
   *) echo "nmcli $*" >> "$W/calls" ;;
 esac
 EOF
-# ip: the default route via wlan0 from $W/route.
+# ip: the default route via wlan0 from $W/route; the router's ARP entry from $W/neigh.
 cat > "$T/bin/ip" <<'EOF'
 #!/bin/bash
-cat "$W/route" 2>/dev/null
+case "$1" in neigh) [ -s "$W/neigh" ] && echo "192.168.1.1 dev wlan0 lladdr 02:00:00:00:00:01 $(cat "$W/neigh")" ;;
+             *) cat "$W/route" 2>/dev/null ;; esac
 EOF
 # iw dev wlan0 info: the chip's channel from $W/iw_chan (none if the file is missing).
 # iw dev wlan0 link: associated unless $W/iw_scanning (then info shows a scan channel).
@@ -77,7 +78,7 @@ saved() {   # saved <uuid> <autoconnect> <band> <ssid>
 }
 new() {   # new [mode line]: a fresh unit, connected to nothing
     W="$T/w$RANDOM$RANDOM"; export W; mkdir -p "$W/run"; : > "$W/calls"
-    export XDG_RUNTIME_DIR="$W/run"
+    export XDG_RUNTIME_DIR="$W/run" DR_WIFI_UI="$W/wifi_ui"
     echo "lo:loopback" > "$W/cons"; : > "$W/inuse"
     echo "default via 192.168.1.1 dev wlan0 proto dhcp" > "$W/route"
     dsi "${1:-$AT60}" > "$W/randr"
@@ -153,6 +154,11 @@ echo "── connected but cut off (router doesn't answer)"
 new; on 2; touch "$W/gw_down" "$W/net_down"; run
 check "ch2 at 60 Hz, no answer -> 55 Hz" "$(calls)" "$SET55"
 check "  says why" "$(said "connected network on channel 2 doesn't answer")" "1"
+new; on 6; touch "$W/gw_down" "$W/net_down"; echo REACHABLE > "$W/neigh"; echo "$(ago 400)" > "$W/run/rangetrack-screen-trouble"; run
+check "router and internet ignore ping, router answers ARP: working, nothing" "$(calls)" ""
+check "  trouble timer cleared" "$([ -e "$W/run/rangetrack-screen-trouble" ] && echo left || echo cleared)" "cleared"
+new; on 6; touch "$W/gw_down" "$W/net_down"; echo FAILED > "$W/neigh"; echo "$(ago 400)" > "$W/run/rangetrack-screen-trouble"; run
+check "no ARP answer either: cut off as before" "$(calls)" "$SET55"
 new; on 6; touch "$W/gw_down"; run
 check "router ignores ping but internet works: nothing" "$(calls)" ""
 new; on 6; touch "$W/gw_down" "$W/net_down"; echo "$(ago 400)" > "$W/run/rangetrack-screen-trouble"; run
@@ -170,6 +176,8 @@ new; saved u1 yes "" "Home Net"; printf '%s\n' "90:6:Neighbour" "72:1:Home Net" 
 check "saved network on ch1 -> 55 Hz, then brings that profile up" "$(calls)" "$SET55
 nmcli connection up uuid u1"
 check "  says why" "$(said 'saved network in sight is on channel 1')" "1"
+new; saved u1 yes "" "Home Net"; echo "72:1:Home Net" > "$W/scan"; date +%s > "$W/wifi_ui"; run
+check "WiFi screen in use: rate set, but no nudge" "$(calls)" "$SET55"
 new; saved u1 yes "" "Home"; printf '%s\n' "90:44:Home" "60:1:Home" > "$W/scan"; run
 check "same network stronger on 5 GHz: its 2.4 GHz channel decides" "$(head -n 1 "$W/calls")" "$SET55"
 new; saved u1 yes "a" "Home"; echo "80:1:Home" > "$W/scan"; run

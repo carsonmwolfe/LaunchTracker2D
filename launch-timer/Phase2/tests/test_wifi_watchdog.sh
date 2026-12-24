@@ -20,18 +20,6 @@ esc() { sed -e 's/\\/\\\\/g' -e 's/:/\\:/g'; }      # nmcli terse escaping
 args=" $* "
 case "$args" in
   *" device set wlan0 autoconnect "*) echo "${!#}" > "$W/dev_autoconnect"; exit 0 ;;
-  *" connection modify --temporary uuid "*)
-      [ -f "$W/modify_fails" ] && exit 1
-      while [ "$1" != uuid ]; do shift; done; d="$W/profiles/$2"; shift 2
-      while [ $# -ge 2 ]; do
-        case "$1" in
-          802-11-wireless-security.pmf) echo "$2" > "$d/pmf" ;;
-          802-11-wireless.cloned-mac-address) printf '%s\n' "$2" > "$d/cloned_mac" ;;
-          *) echo "UNHANDLED nmcli modify $1" >> "$W/calls"; exit 99 ;;
-        esac
-        shift 2
-      done
-      exit 0 ;;
   *" general status "*) [ -f "$W/nm_running" ] && { echo "connected:full"; exit 0; }; exit 8 ;;
   *" -f DEVICE,STATE device "*)
       if [ "$(cat "$W/radio" 2>/dev/null)" = disabled ]; then echo "wlan0:unavailable"
@@ -51,26 +39,19 @@ case "$args" in
         connection.id) f=id ;; 802-11-wireless.ssid) f=ssid ;;
         connection.autoconnect-priority) f=priority ;; connection.autoconnect) f=autoconnect ;;
         802-11-wireless.hidden) f=hidden ;; connection.timestamp) f=timestamp ;;
-        802-11-wireless-security.key-mgmt) f=keymgmt ;; 802-11-wireless-security.pmf) f=pmf ;;
-        802-11-wireless.cloned-mac-address) f=cloned_mac ;;
         *) exit 10 ;;
       esac
       [ -f "$d/$f" ] && cat "$d/$f" | esc || echo ""; exit 0 ;;
   *" connection up uuid "*)
-      uuid=${!#}; d="$W/profiles/$uuid"; rc=$(cat "$W/up_rc_$uuid" 2>/dev/null || echo 4)
-      # A router that only answers another MAC / only works with PMF off
-      [ -f "$W/fixed_by_mac" ] && [ "$(cat "$d/cloned_mac" 2>/dev/null)" = stable ] && rc=0
-      [ -f "$W/fixed_by_pmf" ] && [ "$(cat "$d/pmf" 2>/dev/null)" = disable ] && rc=0
+      while [ "$1" != uuid ]; do shift; done; uuid=$2
+      d="$W/profiles/$uuid"; rc=$(cat "$W/up_rc_$uuid" 2>/dev/null || echo 4)
       echo "attempt $uuid fwdebug=$(cat "$W/fw_debug" 2>/dev/null) autoconnect=$(cat "$W/dev_autoconnect")" >> "$W/calls"
       # A cut-off link that a reconnect clears
       [ "$rc" = 0 ] && [ -f "$W/fixed_by_reconnect" ] && rm -f "$W/gw_down" "$W/net_down" && echo REACHABLE > "$W/neigh"
       if [ "$rc" = 0 ]; then echo connected > "$W/state"; echo "Connection successfully activated"
       else echo "Error: Connection activation failed: (7) Secrets were required, but not provided." >&2; fi
       exit "$rc" ;;
-  *" radio wifi on "*) echo enabled > "$W/radio"
-      [ -f "$W/fixed_by_radio_cycle" ] && for d in "$W"/profiles/*/; do echo 0 > "$W/up_rc_$(basename "$d")"; done
-      exit 0 ;;
-  *" radio wifi off "*) echo disabled > "$W/radio"; exit 0 ;;
+  *" radio wifi on "*) echo enabled > "$W/radio"; exit 0 ;;
   *" radio wifi "*) cat "$W/radio" 2>/dev/null || echo enabled; exit 0 ;;
 esac
 echo "UNHANDLED nmcli $*" >> "$W/calls"; exit 99
@@ -78,6 +59,8 @@ NMCLI
 cat > "$T/bin/systemctl" <<'EOF'
 #!/bin/bash
 echo "systemctl $*" >> "$W/calls"
+[ "$*" = "restart NetworkManager" ] && [ -f "$W/nm_restart_fixes" ] && touch "$W/nm_running"
+exit 0
 EOF
 cat > "$T/bin/pgrep" <<'EOF'
 #!/bin/bash
@@ -87,23 +70,6 @@ case "$*" in *update.sh*) [ -f "$W/update_running" ]; exit ;; esac
 n=$(cat "$W/other_nmcli_checks" 2>/dev/null)
 if [ "${n:-0}" -gt 0 ]; then echo $((n - 1)) > "$W/other_nmcli_checks"; exit 0; fi
 [ -f "$W/other_nmcli" ]
-EOF
-cat > "$T/bin/update-alternatives" <<'EOF'
-#!/bin/bash
-# Fake firmware choice: $W/fw_value is the current one; no file = no such group
-echo "update-alternatives $*" >> "$W/calls"
-FW=/lib/firmware/cypress/cyfmac43455-sdio
-case "$1" in
-  --query) [ -f "$W/fw_value" ] || exit 2
-      printf 'Name: cyfmac43455-sdio.bin\nStatus: auto\nBest: %s\nValue: %s\n\n' "$FW-standard.bin" "$(cat "$W/fw_value")"
-      printf 'Alternative: %s\nPriority: 10\n\nAlternative: %s\nPriority: 50\n' "$FW-minimal.bin" "$FW-standard.bin" ;;
-  --set) [ -f "$W/fw_value" ] || exit 2; echo "$3" > "$W/fw_value"
-      # A router this Pi can only join on the other firmware
-      [ -f "$W/fixed_by_firmware" ] && [ "$3" = "$(cat "$W/fixed_by_firmware")" ] \
-          && for d in "$W"/profiles/*/; do echo 0 > "$W/up_rc_$(basename "$d")"; done
-      exit 0 ;;
-  *) exit 2 ;;
-esac
 EOF
 cat > "$T/bin/rfkill" <<'EOF'
 #!/bin/bash
@@ -151,6 +117,7 @@ cat > "$T/bin/ip" <<'EOF'
 echo "ip $*" >> "$W/calls"
 case "$*" in
   "-4 route show default dev wlan0") cat "$W/route" 2>/dev/null ;;
+  "-4 route show default") cat "$W/route" "$W/route_other" 2>/dev/null ;;
   "neigh flush to "*) [ -f "$W/arp_down" ] && echo FAILED > "$W/neigh" ;;
   "neigh show to "*|"neigh show dev wlan0") [ -s "$W/neigh" ] && echo "192.168.1.1 dev wlan0 lladdr 02:00:00:00:00:01 $(cat "$W/neigh")" ;;
   *) echo "UNHANDLED ip $*" >> "$W/calls"; exit 99 ;;
@@ -197,8 +164,7 @@ echo "REBOOT" >> "$W/calls"
 EOF
 cat > "$T/bin/sleep" <<'EOF'
 #!/bin/bash
-# Instant; optionally kills the watchdog during its 60s WiFi-off (simulates being cut short)
-if [ "$1" = 60 ] && [ -f "$W/kill_during_radio_off" ]; then rm -f "$W/kill_during_radio_off"; kill -9 $PPID; fi
+# Instant
 [ "$1" = 10 ] && [ -f "$W/fw_debug" ] && echo "fw_debug during 10s wait: $(cat "$W/fw_debug")" >> "$W/calls"
 exit 0
 EOF
@@ -220,6 +186,7 @@ new_world() {   # fresh simulated unit: NM up, wlan0 in state $1
     echo "default via 192.168.1.1 dev wlan0 proto dhcp metric 600" > "$W/route"; echo REACHABLE > "$W/neigh"
     export WATCHDOG_REBOOT_STAMP="$W/last_restart" WATCHDOG_REBOOT_CMD="$T/bin/reboot-fake"
     export WATCHDOG_DEBUGFS="$W/debugfs"
+    export WATCHDOG_WIFI_UI="$W/wifi_ui"
 }
 chip_world() {  # chip_world <scenario>: counters the snapshot can read, and what pings do to them
     local S="$W/sys/class/net/wlan0/statistics"; mkdir -p "$S" "$W/debugfs"
@@ -239,41 +206,24 @@ cut_since() {   # cut_since <seconds ago> <runs so far>
     printf 'cutoff_since=%s\ncutoff_runs=%s\nlast_chip_reset=%s\n' $(( $(date +%s) - $1 )) "$2" "${3:-0}" > "$WATCHDOG_STATE"
 }
 restarts() { exact 'REBOOT'; }
-profile() {     # profile <uuid> <name> <ssid> <priority> [timestamp] [autoconnect] [hidden] [key-mgmt]
+after_restart() { sed -n '/^REBOOT$/,$p' "$W/calls" | sed 1d | wc -l | tr -d ' '; }   # calls after it
+stamp_count() { cut -d' ' -f2 "$WATCHDOG_REBOOT_STAMP" 2>/dev/null; }
+profile() {     # profile <uuid> <name> <ssid> <priority> [timestamp] [autoconnect] [hidden]
     local d="$W/profiles/$1"; mkdir -p "$d"
     echo 802-11-wireless > "$d/type"; echo "$2" > "$d/id"; echo "$3" > "$d/ssid"
     echo "$4" > "$d/priority"; echo "${5:-0}" > "$d/timestamp"
     echo "${6:-yes}" > "$d/autoconnect"; echo "${7:-no}" > "$d/hidden"
-    echo "${8-wpa-psk}" > "$d/keymgmt"; echo 0 > "$d/pmf"; echo "" > "$d/cloned_mac"
 }
-offline_20min() {   # state of a unit offline 21+ min, WiFi off/on and chip reset already done
+offline_2h() {      # offline 2 h+, every attempt failing, a chip reset just done; the next run retries
     local n; n=$(date +%s)
-    printf 'offline_runs=10\nfailed_kicks=2\noffline_since=%s\nlast_radio_cycle=%s\nlast_chip_reset=%s\n' \
-        $((n - 1300)) "$n" "$n" > "$WATCHDOG_STATE"
+    printf 'offline_runs=59\nfailed_kicks=2\noffline_since=%s\nlast_chip_reset=%s\n' $((n - 7300)) "$n" > "$WATCHDOG_STATE"
 }
-offline_hour() {    # a unit offline 70 min whose second break just ended
-    local n; n=$(date +%s)
-    printf 'offline_runs=30\nfailed_kicks=2\noffline_since=%s\nlast_radio_cycle=%s\nlast_chip_reset=%s\nbreak_until=%s\nbreaks=2\n' \
-        $((n - 4200)) "$n" "$n" $((n - 1)) > "$WATCHDOG_STATE"
-    echo no > "$W/dev_autoconnect"
-}
-FWDIR=/lib/firmware/cypress/cyfmac43455-sdio
-firmwares() { echo "$FWDIR-standard.bin" > "$W/fw_value"; }   # the chip's two firmwares, standard in use
-fw_now()    { basename "$(cat "$W/fw_value")"; }
-fw_sets()   { count 'update-alternatives --set'; }
-on_break() {        # state of a unit partway through a break
-    printf 'break_until=%s\nbreaks=1\noffline_runs=12\noffline_since=%s\n' \
-        $(( $(date +%s) + 600 )) $(( $(date +%s) - 1500 )) > "$WATCHDOG_STATE"
-}
-break_ends() { sed -i.bak "s/^break_until=.*/break_until=$(( $(date +%s) - 1 ))/" "$WATCHDOG_STATE"; }
-break_mins() { echo $(( ($(st break_until) - $(date +%s) + 30) / 60 )); }
 visible() { printf '%s\n' "$@" > "$W/visible"; }
 up_ok()   { echo 0 > "$W/up_rc_$1"; }
 run()     { PATH="$T/bin:$PATH" bash "$WATCHDOG" "$@" > "$W/out" 2>&1; }
 ups()     { grep -o 'connection up uuid [^ ]*' "$W/calls" | awk '{print $4}' | tr '\n' ' ' | sed 's/ $//'; }
 count()   { grep -c -- "$1" "$W/calls"; }
 exact()   { grep -cx -- "$1" "$W/calls"; }
-radio_cycles() { exact 'nmcli radio wifi off'; }
 chip_resets()  { exact 'modprobe brcmfmac'; }
 st()      { grep "^$1=" "$WATCHDOG_STATE" 2>/dev/null | cut -d= -f2; }
 check() {       # check <description> <actual> <expected>
@@ -366,25 +316,25 @@ check "waited for it to finish" "$(cat "$W/other_nmcli_checks")" "0"
 echo 3 > "$W/other_nmcli_checks"; up_ok u24; run
 check "and acts on schedule" "$(ups)" "u24"
 
-echo "11. every attempt fails -> WiFi off/on after 3 rounds, chip reset after 6, both rate limited"
+echo "11. every attempt fails -> chip reset after 6 rounds, at most 1 per hour and 3 per outage"
 new_world disconnected; field_networks; visible "HomeNet 2.4" "HomeNet Guest"
-i=0; while [ $i -lt 3 ]; do run; i=$((i+1)); done          # grace + 2 failed rounds
-check "nothing drastic yet" "$(radio_cycles)/$(chip_resets)" "0/0"
-run                                                          # 3rd failed round
-check "WiFi switched off and back on" "$(radio_cycles)/$(exact 'nmcli radio wifi on')" "1/1"
-check "radio left on" "$(cat "$W/radio")" "enabled"
-check "retried straight after the off/on" "$(grep -c 'connecting "HomeNet 2.4"' "$WATCHDOG_LOG")" "4"
-i=0; while [ $i -lt 3 ]; do run; i=$((i+1)); done          # rounds 4-6
+i=0; while [ $i -lt 6 ]; do run; i=$((i+1)); done          # grace + 5 failed rounds
+check "nothing drastic yet" "$(chip_resets)" "0"
+run                                                          # 6th failed round
 check "chip reset after 6 rounds" "$(chip_resets)" "1"
 check "driver unloaded in the right order, then reloaded" "$(grep -E '^modprobe' "$W/calls" | tr '\n' '|')" "modprobe -r brcmfmac_wcc|modprobe -r brcmfmac|modprobe brcmfmac|"
 check "rfkill unblock + NetworkManager restart" "$(exact 'rfkill unblock wifi')/$(count 'systemctl restart NetworkManager')" "1/1"
 check "logged the chip came back" "$(grep -c 'WiFi chip is back' "$WATCHDOG_LOG")" "1"
+check "WiFi never switched off, NetworkManager's retries left on" "$(count 'radio wifi off')|$(cat "$W/dev_autoconnect")" "0|yes"
 i=0; while [ $i -lt 12 ]; do run; i=$((i+1)); done
-check "no repeats inside their limits" "$(radio_cycles)/$(chip_resets)" "1/1"
-sed -i.bak "s/^last_radio_cycle=.*/last_radio_cycle=$(( $(date +%s) - 1900 ))/" "$WATCHDOG_STATE"; run
-check "WiFi off/on allowed again after 30 min" "$(radio_cycles)" "2"
-sed -i.bak "s/^last_chip_reset=.*/last_chip_reset=$(( $(date +%s) - 3700 ))/" "$WATCHDOG_STATE"; run
-check "chip reset allowed again after an hour" "$(chip_resets)" "2"
+check "no repeat inside the hour" "$(chip_resets)" "1"
+older() { sed -i.bak "s/^last_chip_reset=.*/last_chip_reset=$(( $(date +%s) - 3700 ))/" "$WATCHDOG_STATE"; }
+older; run
+check "allowed again after an hour" "$(chip_resets)" "2"
+for k in 1 2; do older; i=0; while [ $i -lt 6 ]; do run; i=$((i+1)); done; done   # 6 more failed rounds each
+check "no more than 3 for one outage" "$(chip_resets)|$(st chip_resets)" "3|3"
+echo connected > "$W/state"; run
+check "back online: the count starts over" "$(st chip_resets)" "0"
 
 echo "12. NetworkManager not running -> no action"
 new_world disconnected; field_networks; visible "HomeNet 2.4"; rm "$W/nm_running"
@@ -417,7 +367,7 @@ check "valid value still read (1 -> 2 -> acts)" "$(ups)" "u24"
 echo "16. replay of 2026-10-16: every attempt fails for 6 rounds, then works"
 new_world disconnected; field_networks; visible "HomeNet Guest" "HomeNet 2.4"
 i=0; while [ $i -lt 7 ]; do run; i=$((i+1)); done      # grace + 6 failed rounds
-check "still offline; 1 WiFi off/on and 1 chip reset so far" "$(cat "$W/state"),$(radio_cycles),$(chip_resets)" "disconnected,1,1"
+check "still offline; 1 chip reset so far" "$(cat "$W/state"),$(chip_resets)" "disconnected,1"
 up_ok u24                                             # it starts working
 run
 check "reconnects on the next run" "$(cat "$W/state")" "connected"
@@ -456,11 +406,12 @@ printf 'failed_kicks=5\noffline_runs=5\n' > "$WATCHDOG_STATE"; run
 check "unload/load brcmfmac only" "$(grep -E '^modprobe' "$W/calls" | tr '\n' '|')" "modprobe -r brcmfmac|modprobe brcmfmac|"
 check "logged the chip came back" "$(grep -c 'WiFi chip is back' "$WATCHDOG_LOG")" "1"
 
-echo "22. chip doesn't come back -> says so, no reset storm"
+echo "22. chip doesn't come back, a restart not allowed yet -> says so, no reset storm"
 new_world disconnected; field_networks; visible "HomeNet 2.4"; touch "$W/chip_dead"
+echo "$(( $(date +%s) - 3600 )) 1" > "$WATCHDOG_REBOOT_STAMP"
 printf 'failed_kicks=5\noffline_runs=5\n' > "$WATCHDOG_STATE"; run
 check "logged that only a restart will recover it" "$(grep -c 'did NOT come back' "$WATCHDOG_LOG")" "1"
-check "NetworkManager still restarted" "$(count 'systemctl restart NetworkManager')" "1"
+check "no restart, NetworkManager still restarted" "$(restarts)|$(count 'systemctl restart NetworkManager')" "0|1"
 i=0; while [ $i -lt 10 ]; do run; i=$((i+1)); done
 check "no further resets within the hour" "$(chip_resets)" "1"
 
@@ -469,97 +420,7 @@ new_world disconnected; field_networks; visible "HomeNet 2.4" "HomeNet Guest"; t
 n=0; while [ "$(cat "$W/state")" != connected ] && [ $n -lt 20 ]; do run; n=$((n+1)); done
 check "back online without a reboot" "$(cat "$W/state")" "connected"
 check "8 runs (~16 min): grace, 6 failed rounds + reset, reconnect" "$n" "8"
-check "one WiFi off/on, one chip reset" "$(radio_cycles)/$(chip_resets)" "1/1"
-
-echo "24. WiFi off/on is enough -> back in the same run, no chip reset"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; touch "$W/fixed_by_radio_cycle"
-n=0; while [ "$(cat "$W/state")" != connected ] && [ $n -lt 20 ]; do run; n=$((n+1)); done
-check "connected on run 4" "$(cat "$W/state"),$n" "connected,4"
-check "no chip reset" "$(chip_resets)" "0"
-check "failure counter cleared" "$(st failed_kicks)" "0"
-
-echo "25. cut short while WiFi is off -> turned back on next run, limit still holds"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; touch "$W/kill_during_radio_off"
-printf 'failed_kicks=2\noffline_runs=3\n' > "$WATCHDOG_STATE"; run
-check "run died with WiFi off" "$(cat "$W/radio")" "disabled"
-check "off/on was recorded before the long part" "$([ "$(st last_radio_cycle)" -gt 0 ] 2>/dev/null && echo saved || echo lost)" "saved"
-run
-check "next run turns WiFi back on" "$(cat "$W/radio"),$(exact 'nmcli radio wifi on')" "enabled,1"
-run; run; run
-check "no second off/on inside 30 min" "$(radio_cycles)" "1"
-
-echo "26. offline 20+ min, every round failing -> PMF off, then a different MAC, then a 15-min break"
-new_world disconnected; field_networks; visible "HomeNet 2.4" "HomeNet Guest"; offline_20min
-run
-check "normal round, then both variants on the best network" "$(ups)" "u24 uent u24 u24"
-check "PMF off first, then MAC, then put back" "$(grep -o 'modify --temporary uuid u24 [^ ]*' "$W/calls" | awk '{print $NF}' | tr '\n' ' ')" "802-11-wireless-security.pmf 802-11-wireless.cloned-mac-address 802-11-wireless-security.pmf "
-check "profile back as it was" "$(cat "$W/profiles/u24/pmf"),$(cat "$W/profiles/u24/cloned_mac")" "0,"
-check "NetworkManager's own attempts paused" "$(cat "$W/dev_autoconnect")" "no"
-check "15 min break" "$(break_mins)" "15"
-check "logged the break" "$(grep -c 'not trying for 15 min' "$WATCHDOG_LOG")" "1"
-check "no WiFi off/on or chip reset" "$(radio_cycles)/$(chip_resets)" "0/0"
-
-echo "27. during the break: no attempts at all"
-run; run; run
-check "no new attempts" "$(ups)" "u24 uent u24 u24"
-check "still paused" "$(cat "$W/dev_autoconnect")" "no"
-
-echo "28. break over, still failing -> tries again; next breaks 30, 60, 60 min"
-break_ends; run
-check "a normal round and the variants again" "$(ups)" "u24 uent u24 u24 u24 uent u24 u24"
-check "pause lifted before retrying (no attempt while paused)" "$(grep -c 'attempt .* autoconnect=no' "$W/calls")" "0"
-check "second break 30 min" "$(break_mins)" "30"
-break_ends; run
-check "third break 60 min" "$(break_mins)" "60"
-break_ends; run
-check "then 60 min again" "$(break_mins),$(st breaks)" "60,4"
-check "no WiFi off/on or chip reset during breaks" "$(radio_cycles)/$(chip_resets)" "0/0"
-
-echo "29. network answers again at a retry -> connected; break state cleared"
-up_ok u24; break_ends; run
-check "connected" "$(cat "$W/state")" "connected"
-run
-check "breaks cleared, NetworkManager auto-connect on" "$(st breaks),$(st break_until),$(cat "$W/dev_autoconnect")" "0,0,yes"
-check "logged back online after the breaks" "$(grep -c 'back online (offline ~2[0-9] min, after 4 break' "$WATCHDOG_LOG")" "1"
-
-echo "30. router only answers a different MAC -> connects with it and keeps it"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; touch "$W/fixed_by_mac"; offline_20min
-run
-check "connected" "$(cat "$W/state")" "connected"
-check "normal, PMF off, different MAC" "$(ups)" "u24 u24 u24"
-check "different MAC kept in memory" "$(cat "$W/profiles/u24/cloned_mac")" "stable"
-check "logged which one worked" "$(grep -c 'connected to "HomeNet 2.4" with a different MAC address' "$WATCHDOG_LOG")" "1"
-check "no break" "$(st break_until)" "0"
-
-echo "31. works with PMF off -> stops there, MAC left alone"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; touch "$W/fixed_by_pmf"; offline_20min
-run
-check "connected after normal + PMF off" "$(cat "$W/state"),$(ups)" "connected,u24 u24"
-check "PMF off kept, MAC untouched" "$(cat "$W/profiles/u24/pmf"),$(cat "$W/profiles/u24/cloned_mac")" "disable,"
-check "logged" "$(grep -c 'with PMF off (kept until NetworkManager restarts)' "$WATCHDOG_LOG")" "1"
-
-echo "32. open network -> no PMF variant, MAC variant only, then put back"
-new_world disconnected; profile op "Cafe" "Cafe" 0 0 yes no ""; visible Cafe; offline_20min
-run
-check "normal + different MAC" "$(ups)" "op op"
-check "PMF never touched" "$(count 'security.pmf')" "0"
-check "MAC put back" "$(cat "$W/profiles/op/cloned_mac")" ""
-
-echo "33. nothing saved in range for 20+ min -> no break (it may reappear any minute)"
-new_world disconnected; field_networks; visible "Neighbor-WiFi"; offline_20min
-run
-check "no break, auto-connect left on" "$(st break_until),$(cat "$W/dev_autoconnect")" "0,yes"
-check "no variants" "$(count 'modify --temporary')" "0"
-
-echo "34. connected from the WiFi screen during a break -> auto-connect back on"
-new_world connected; field_networks; on_break; echo no > "$W/dev_autoconnect"
-run
-check "auto-connect on, break cleared" "$(cat "$W/dev_autoconnect"),$(st break_until),$(st breaks)" "yes,0,0"
-
-echo "35. NetworkManager restarted during a break -> pause applied again, still no attempts"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; on_break
-run
-check "paused, no attempts" "$(cat "$W/dev_autoconnect"),$(ups)" "no,"
+check "one chip reset" "$(chip_resets)" "1"
 
 echo "36. driver's own reason saved (at most once per 30 min), debug switched back off"
 new_world disconnected; field_networks; visible "HomeNet 2.4"; echo 0 > "$W/fw_debug"
@@ -597,48 +458,6 @@ run; run
 check "attempted" "$(ups)" "u24"
 check "no driver log written" "$([ -e "$W/wd_diag.log" ] && echo written || echo none)" "none"
 
-echo "39. --dry-run during a break changes nothing"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; on_break; echo no > "$W/dev_autoconnect"
-run --dry-run
-check "no NetworkManager changes, no attempts" "$(count 'device set')|$(ups)" "0|"
-check "says it's on a break" "$(grep -c 'on a break from trying' "$W/out")" "1"
-
-echo "40. offline an hour, network in range, every attempt failing -> other firmware, kept once it connects"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; firmwares; echo "$FWDIR-minimal.bin" > "$W/fixed_by_firmware"; offline_hour
-run
-check "switched to minimal" "$(fw_now)" "cyfmac43455-sdio-minimal.bin"
-check "chip reset to load it" "$(chip_resets)" "1"
-check "connected" "$(cat "$W/state")" "connected"
-check "normal, PMF off, MAC, then after the switch" "$(ups)" "u24 u24 u24 u24"
-check "logged" "$(grep -c 'switching the WiFi firmware to minimal (was standard)' "$WATCHDOG_LOG")/$(grep -c 'connected on the minimal firmware: keeping it' "$WATCHDOG_LOG")" "1/1"
-check "no break" "$(st break_until)" "0"
-run
-check "stays on it" "$(fw_now),$(fw_sets)" "cyfmac43455-sdio-minimal.bin,1"
-
-echo "41. still failing after the switch -> break; switches back no sooner than 3 hours later"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; firmwares; offline_hour
-run
-check "switched, still offline, 60 min break" "$(fw_now),$(cat "$W/state"),$(break_mins)" "cyfmac43455-sdio-minimal.bin,disconnected,60"
-break_ends; run
-check "not again within 3 hours" "$(fw_sets)" "1"
-sed -i.bak "s/^last_fw_swap=.*/last_fw_swap=$(( $(date +%s) - 10900 ))/" "$WATCHDOG_STATE"; break_ends; run
-check "back to standard after 3 hours" "$(fw_now),$(fw_sets)" "cyfmac43455-sdio-standard.bin,2"
-
-echo "42. offline under an hour -> no firmware switch yet"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; firmwares; offline_20min
-run; break_ends; run
-check "no switch" "$(fw_sets)" "0"
-
-echo "43. router off (no saved network in range) for over an hour -> never switches firmware"
-new_world disconnected; field_networks; visible "Neighbor-WiFi"; firmwares; offline_hour
-run; run
-check "no switch" "$(fw_sets)" "0"
-
-echo "44. chip without a firmware choice -> skipped, break as before"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; offline_hour
-run
-check "no switch, 60 min break" "$(fw_sets),$(break_mins)" "0,60"
-
 echo "46. connected and the router answers -> nothing, no ARP flush"
 new_world connected; field_networks; echo u24 > "$W/active_uuid"
 run; run; run
@@ -665,17 +484,18 @@ check "  logged once" "$(grep -c "connected, but the router doesn't answer" "$WA
 run
 check "run 3 (~5 min): reconnects the network in use" "$(ups)" "u24"
 check "  logged" "$(grep -c 'reconnecting "HomeNet 2.4"' "$WATCHDOG_LOG")" "1"
-run; run
-check "runs 4-5: nothing more" "$(ups)|$(chip_resets)" "u24|0"
 run
-check "run 6 (~11 min): chip reset" "$(chip_resets)" "1"
+check "run 4: nothing more" "$(ups)|$(chip_resets)" "u24|0"
+run
+check "run 5 (~9 min): chip reset" "$(chip_resets)" "1"
 check "  logged why" "$(grep -c 'resetting the WiFi chip (connected but cut off' "$WATCHDOG_LOG")" "1"
 run; run; run
-check "no second reset or restart before 20 min" "$(chip_resets)|$(restarts)" "1|0"
-sed -i.bak "s/^cutoff_since=.*/cutoff_since=$(( $(date +%s) - 1210 ))/" "$WATCHDOG_STATE"; run
-check "20 min: restarts the Pi" "$(restarts)" "1"
+check "no second reset or restart before 15 min" "$(chip_resets)|$(restarts)" "1|0"
+sed -i.bak "s/^cutoff_since=.*/cutoff_since=$(( $(date +%s) - 910 ))/" "$WATCHDOG_STATE"; run
+check "15 min: restarts the Pi" "$(restarts)" "1"
 check "  logged" "$(grep -c 'restarting the Pi' "$WATCHDOG_LOG")" "1"
-check "  time of the restart kept on the SD card" "$(( $(date +%s) - $(cat "$WATCHDOG_REBOOT_STAMP") < 5 ))" "1"
+check "  time of the restart kept on the SD card, first for this outage" "$(( $(date +%s) - $(cut -d' ' -f1 "$WATCHDOG_REBOOT_STAMP") < 5 )),$(stamp_count)" "1,1"
+check "  the run stops there" "$(after_restart)" "0"
 check "  counters cleared before it" "$(st cutoff_runs),$(st cutoff_since)" "0,0"
 
 echo "50. after the restart, cut off again within 6 hours -> no second restart"
@@ -703,7 +523,7 @@ sed -i.bak "s/^cutoff_since=.*/cutoff_since=$(( $(date +%s) - 1300 ))/" "$WATCHD
 check "one chip reset, no restart" "$(chip_resets)|$(restarts)" "1|0"
 check "back to normal" "$(st cutoff_runs)" "0"
 
-echo "53. chip reset done in the last hour -> skipped; restart still comes at 20 min"
+echo "53. chip reset done in the last hour -> skipped; restart still comes at 15 min"
 new_world connected; field_networks; cut_off
 cut_since 1250 8 "$(( $(date +%s) - 600 ))"; run
 check "no chip reset, restart" "$(chip_resets)|$(restarts)" "0|1"
@@ -795,6 +615,120 @@ run
 check "console lines saved" "$(grep -c 'CONSOLE: .*allocfrag failed' "$W/wd_diag.log")" "1"
 check "debug flag back to what it was" "$(cat "$W/fw_debug"),$(st fw_debug_on)" "0,0"
 check "it was on meanwhile (0x100000)" "$(grep '^fw_debug during 10s wait' "$W/calls" | awk '{print $NF}')" "1048576"
+
+# ── Restarting the Pi as the last step ─────────────────────────────────────────
+echo "77. NetworkManager not answering -> restarts it after 2 runs, the Pi after 6"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; rm "$W/nm_running"
+run
+check "run 1: only logged" "$(count 'systemctl restart NetworkManager')|$(restarts)" "0|0"
+run
+check "run 2: NetworkManager restarted" "$(count 'systemctl restart NetworkManager')|$(restarts)" "1|0"
+run; run; run
+check "runs 3-5: waits" "$(count 'systemctl restart NetworkManager')|$(restarts)" "1|0"
+run
+check "run 6: restarts the Pi" "$(restarts)" "1"
+check "  logged why" "$(grep -c "NetworkManager not responding for ~12 min (restarting it didn't help): restarting the Pi" "$WATCHDOG_LOG")" "1"
+check "  no connection attempts meanwhile" "$(ups)" ""
+
+echo "78. restarting NetworkManager fixes it -> back to normal, no restart"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; up_ok u24; rm "$W/nm_running"; touch "$W/nm_restart_fixes"
+run; run; run; run
+check "normal again: counter cleared, reconnected" "$(st nm_dead_runs)|$(ups)|$(restarts)" "0|u24|0"
+
+echo "79. the WiFi chip doesn't come back after a reset -> restarts the Pi"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; touch "$W/chip_dead"
+printf 'failed_kicks=5\noffline_runs=5\n' > "$WATCHDOG_STATE"; run
+check "restarted" "$(restarts)" "1"
+check "  logged why" "$(grep -c "the WiFi chip didn't come back after a reset (only a restart brings it back): restarting the Pi" "$WATCHDOG_LOG")" "1"
+check "  nothing after it (no NetworkManager restart)" "$(after_restart)|$(count 'systemctl restart NetworkManager')" "0|0"
+
+echo "80. offline 2 h with a saved network in range, every attempt failing -> restart"
+new_world disconnected; field_networks; visible "HomeNet 2.4" "HomeNet Guest"; offline_2h; run
+check "tried first, then restarted" "$(ups | cut -d' ' -f1)|$(restarts)" "u24|1"
+check "  logged why" "$(grep -c "offline 121 min with a saved network in range (reconnecting and chip resets didn't help): restarting the Pi" "$WATCHDOG_LOG")" "1"
+
+echo "81. same, but the Pi restarted in the last 6 h -> waits"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; offline_2h
+echo $(( $(date +%s) - 3600 )) > "$WATCHDOG_REBOOT_STAMP"; run
+check "no restart" "$(restarts)" "0"
+check "  says why" "$(grep -c 'restarted 60 min ago, so not again yet' "$WATCHDOG_LOG")" "1"
+
+echo "82. offline less than 2 h -> no restart"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; offline_2h
+sed -i.bak "s/^offline_since=.*/offline_since=$(( $(date +%s) - 4200 ))/" "$WATCHDOG_STATE"; run
+check "tried, no restart" "$(ups)|$(restarts)" "u24|0"
+
+echo "83. offline 2 h but no saved network in range -> no restart"
+new_world disconnected; field_networks; visible "Neighbor-WiFi"; offline_2h; run
+check "no restart" "$(restarts)" "0"
+
+echo "84. online over Ethernet -> no restart"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; offline_2h
+echo "default via 192.168.1.1 dev eth0 proto dhcp metric 100" > "$W/route_other"; run
+check "no restart, says why" "$(restarts)|$(grep -c 'the Pi is online over eth0, so no restart' "$WATCHDOG_LOG")" "0|1"
+
+echo "85. the WiFi screen in use -> the watchdog stands down completely, restart included"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; up_ok u24; date +%s > "$W/wifi_ui"
+run; run; run
+check "no attempts, nothing counted" "$(ups)|$(st offline_runs)" "|"
+new_world connected; field_networks; cut_off; cut_since 1300 9; date +%s > "$W/wifi_ui"; run
+check "cut off 20 min: no restart, no pings" "$(restarts)|$(count '^ping')" "0|0"
+echo $(( $(date +%s) - 700 )) > "$W/wifi_ui"; run
+check "restarts once the screen has been left 10 min" "$(restarts)" "1"
+
+echo "86. stuck connecting 2 h -> restarts the Pi"
+new_world connecting; field_networks
+n=$(date +%s); printf 'connecting_runs=3\noffline_since=%s\nlast_chip_reset=%s\n' $((n - 7300)) "$n" > "$WATCHDOG_STATE"; run
+check "restarted, and the run stops there" "$(restarts)|$(after_restart)" "1|0"
+
+echo "87. WiFi unavailable 2 h -> restarts the Pi"
+new_world unavailable; field_networks
+n=$(date +%s); printf 'unavailable_runs=2\noffline_since=%s\nlast_chip_reset=%s\n' $((n - 7300)) "$n" > "$WATCHDOG_STATE"; run
+check "restarted" "$(restarts)" "1"
+
+echo "88. offline 20+ min -> retries every 3rd run (NetworkManager keeps trying in between)"
+new_world disconnected; field_networks; visible "HomeNet 2.4"
+n=$(date +%s); printf 'offline_runs=10\nfailed_kicks=0\noffline_since=%s\nlast_chip_reset=%s\n' $((n - 1300)) "$n" > "$WATCHDOG_STATE"
+run
+check "run 11: skipped" "$(ups)" ""
+run
+check "run 12: retries" "$(ups)" "u24"
+run; run
+check "runs 13-14: skipped" "$(ups)" "u24"
+check "  counted, NetworkManager's retries left on" "$(st offline_runs)|$(cat "$W/dev_autoconnect")" "14|yes"
+
+echo "89. router off (no saved network in range) -> waits: no failure count, no chip reset"
+new_world disconnected; field_networks; visible "Neighbor-WiFi"
+i=0; while [ $i -lt 12 ]; do run; i=$((i+1)); done
+check "nothing tried, nothing reset" "$(ups)|$(chip_resets)|$(st failed_kicks)" "|0|0"
+check "  logged once, not every run" "$(grep -c 'no saved network in range' "$WATCHDOG_LOG")" "1"
+visible "HomeNet 2.4"; up_ok u24; run
+check "back in range -> connects at once" "$(ups)|$(cat "$W/state")" "u24|connected"
+
+echo "90. at most 2 restarts per outage; the count starts over once it's back"
+new_world connected; field_networks; cut_off; cut_since 1300 9
+echo "$(( $(date +%s) - 30000 )) 2" > "$WATCHDOG_REBOOT_STAMP"; run
+check "third restart refused" "$(restarts)" "0"
+check "  says why" "$(grep -c 'already restarted 2 times for this outage' "$WATCHDOG_LOG")" "1"
+rm -f "$W/gw_down" "$W/net_down" "$W/arp_down"; echo REACHABLE > "$W/neigh"; run
+check "answers again -> count back to 0" "$(stamp_count)" "0"
+cut_off; cut_since 1300 9; run
+check "a new outage may restart again" "$(restarts)|$(stamp_count)" "1|1"
+
+echo "91. an older version left auto-connect off for a break -> switched back on once"
+new_world disconnected; field_networks; echo no > "$W/dev_autoconnect"
+printf 'break_until=%s\nbreaks=1\noffline_runs=12\n' $(( $(date +%s) + 600 )) > "$WATCHDOG_STATE"
+run
+check "auto-connect on, logged" "$(cat "$W/dev_autoconnect")|$(grep -c 'auto-connect switched back on' "$WATCHDOG_LOG")" "yes|1"
+check "  old keys dropped" "$(grep -c '^break' "$WATCHDOG_STATE")" "0"
+run
+check "  only once" "$(grep -c 'auto-connect switched back on' "$WATCHDOG_LOG")" "1"
+
+echo "92. NetworkManager hung and a restart not allowed -> NetworkManager restarted instead"
+new_world disconnected; field_networks; rm "$W/nm_running"
+echo "$(( $(date +%s) - 3600 )) 1" > "$WATCHDOG_REBOOT_STAMP"; printf 'nm_dead_runs=5\n' > "$WATCHDOG_STATE"
+run
+check "no restart, NetworkManager restarted" "$(restarts)|$(count 'systemctl restart NetworkManager')" "0|1"
 
 echo "45. nmcli calls the fake didn't understand (would mean a wrong command)"
 grep -h "UNHANDLED" "$T"/w*/calls 2>/dev/null | sort -u
