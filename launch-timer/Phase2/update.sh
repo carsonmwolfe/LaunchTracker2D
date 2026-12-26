@@ -410,10 +410,14 @@ fi
 # profile when you connect, which drops these settings until the next update.
 # nmcli only — on some units sudo is passwordless ONLY for a whitelist (nmcli,
 # systemctl restart NM, reboot...), so sudo tee/iw writes silently fail.
-nmcli -t -f NAME,TYPE con show 2>/dev/null | awk -F: '$2=="802-11-wireless"{print $1}' | while read -r P; do
+# Only profiles not already set are changed: every change rewrites the profile
+# file, and on NetworkManager before 1.52.1-1+rpt5 a power cut right after such
+# a write could leave it empty (the saved network gone).
+nmcli -t -f UUID,TYPE con show 2>/dev/null | awk -F: '$2=="802-11-wireless"{print $1}' | while read -r P; do
+    [ "$(nmcli -g 802-11-wireless.powersave,connection.autoconnect-retries connection show "$P" 2>/dev/null | tr '\n' ' ')" = "disable 0 " ] && continue
     sudo nmcli connection modify "$P" 802-11-wireless.powersave 2 connection.autoconnect-retries 0 2>/dev/null || true
+    echo "$LOG_PREFIX WiFi reliability applied to a saved profile (powersave off, infinite retries)"
 done
-echo "$LOG_PREFIX WiFi reliability applied to saved profiles (powersave off, infinite retries)"
 
 # Ensure Tailscale restarts after failure and waits for NetworkManager
 # (tailscaled starts before WiFi is connected at boot and fails silently)

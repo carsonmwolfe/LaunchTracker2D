@@ -59,7 +59,18 @@ cat > "$T/bin/flock" <<'EOF'
 #!/bin/bash
 [ ! -f "$W/locked" ]
 EOF
-for c in nmcli iw raspi-config rfkill visudo; do printf '#!/bin/bash\nexit 0\n' > "$T/bin/$c"; done
+for c in iw raspi-config rfkill visudo; do printf '#!/bin/bash\nexit 0\n' > "$T/bin/$c"; done
+# Two saved WiFi profiles: "uset" already has the reliability settings, "unew" doesn't.
+cat > "$T/bin/nmcli" <<'EOF'
+#!/bin/bash
+case "$*" in
+  "-t -f UUID,TYPE con show") printf 'uset:802-11-wireless\nunew:802-11-wireless\neth:802-3-ethernet\n' ;;
+  *"connection show uset") printf 'disable\n0\n' ;;
+  *"connection show unew") printf 'default\n-1\n' ;;
+esac
+exit 0
+EOF
+chmod +x "$T/bin/nmcli"
 chmod +x "$T/bin/"*
 
 # A fake app server. MODE: good | crash (exits at start) | baddata (/api/data fails)
@@ -153,6 +164,7 @@ check "server runs it" "$(serving)" "${V2:0:7}"
 check "status ok" "$(status)" "ok"
 check "nothing pending" "$(ls "$RT_HOME/.rangetrack_update_pending" 2>/dev/null)" ""
 check "history logged" "$(grep -c "$V2" "$RT_HOME/.rangetrack_updates.json")" "1"
+check "WiFi settings: only the profile missing them is changed" "$(grep 'connection modify' "$W/calls" | awk '{print $5}' | sort -u | tr '\n' ' ')" "unew "
 check "settings kept" "$(cat "$RT_REPO/launch-timer/Phase2/settings.json")" '{"brightness": 7}'
 
 echo "2. new version crashes -> rolled back, marked bad"

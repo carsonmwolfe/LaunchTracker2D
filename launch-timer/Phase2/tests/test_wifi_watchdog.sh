@@ -46,12 +46,14 @@ case "$args" in
       while [ "$1" != uuid ]; do shift; done; uuid=$2
       d="$W/profiles/$uuid"; rc=$(cat "$W/up_rc_$uuid" 2>/dev/null || echo 4)
       echo "attempt $uuid fwdebug=$(cat "$W/fw_debug" 2>/dev/null) autoconnect=$(cat "$W/dev_autoconnect")" >> "$W/calls"
+      # Someone opens the WiFi screen while this attempt runs
+      [ -f "$W/ui_on_up" ] && date +%s > "$W/wifi_ui"
       # A cut-off link that a reconnect clears
       [ "$rc" = 0 ] && [ -f "$W/fixed_by_reconnect" ] && rm -f "$W/gw_down" "$W/net_down" && echo REACHABLE > "$W/neigh"
       if [ "$rc" = 0 ]; then echo connected > "$W/state"; echo "Connection successfully activated"
       else echo "Error: Connection activation failed: (7) Secrets were required, but not provided." >&2; fi
       exit "$rc" ;;
-  *" radio wifi on "*) echo enabled > "$W/radio"; exit 0 ;;
+  *" radio wifi on "*) [ -f "$W/radio_stuck" ] || echo enabled > "$W/radio"; exit 0 ;;
   *" radio wifi "*) cat "$W/radio" 2>/dev/null || echo enabled; exit 0 ;;
 esac
 echo "UNHANDLED nmcli $*" >> "$W/calls"; exit 99
@@ -60,6 +62,8 @@ cat > "$T/bin/systemctl" <<'EOF'
 #!/bin/bash
 echo "systemctl $*" >> "$W/calls"
 [ "$*" = "restart NetworkManager" ] && [ -f "$W/nm_restart_fixes" ] && touch "$W/nm_running"
+# WiFi not back after a chip reset: the state given, and no route over it
+[ "$*" = "restart NetworkManager" ] && [ -f "$W/nm_state_after_reset" ] && { cp "$W/nm_state_after_reset" "$W/state"; rm -f "$W/route"; }
 exit 0
 EOF
 cat > "$T/bin/pgrep" <<'EOF'
@@ -187,6 +191,8 @@ new_world() {   # fresh simulated unit: NM up, wlan0 in state $1
     export WATCHDOG_REBOOT_STAMP="$W/last_restart" WATCHDOG_REBOOT_CMD="$T/bin/reboot-fake"
     export WATCHDOG_DEBUGFS="$W/debugfs"
     export WATCHDOG_WIFI_UI="$W/wifi_ui"
+    # Seconds since boot: the same as the clock here, so the times tests write line up
+    echo "$(date +%s).00 0.00" > "$W/uptime"; export WATCHDOG_UPTIME="$W/uptime"
 }
 chip_world() {  # chip_world <scenario>: counters the snapshot can read, and what pings do to them
     local S="$W/sys/class/net/wlan0/statistics"; mkdir -p "$S" "$W/debugfs"
@@ -216,7 +222,7 @@ profile() {     # profile <uuid> <name> <ssid> <priority> [timestamp] [autoconne
 }
 offline_2h() {      # offline 2 h+, every attempt failing, a chip reset just done; the next run retries
     local n; n=$(date +%s)
-    printf 'offline_runs=59\nfailed_kicks=2\noffline_since=%s\nlast_chip_reset=%s\n' $((n - 7300)) "$n" > "$WATCHDOG_STATE"
+    printf 'offline_runs=59\nfailed_kicks=2\noffline_since=%s\nfailing_since=%s\nlast_chip_reset=%s\n' $((n - 7300)) $((n - 7300)) "$n" > "$WATCHDOG_STATE"
 }
 visible() { printf '%s\n' "$@" > "$W/visible"; }
 up_ok()   { echo 0 > "$W/up_rc_$1"; }
@@ -618,7 +624,7 @@ check "it was on meanwhile (0x100000)" "$(grep '^fw_debug during 10s wait' "$W/c
 
 # ── Restarting the Pi as the last step ─────────────────────────────────────────
 echo "77. NetworkManager not answering -> restarts it after 2 runs, the Pi after 6"
-new_world disconnected; field_networks; visible "HomeNet 2.4"; rm "$W/nm_running"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; rm "$W/nm_running" "$W/route"   # disconnected: no route
 run
 check "run 1: only logged" "$(count 'systemctl restart NetworkManager')|$(restarts)" "0|0"
 run
@@ -645,7 +651,7 @@ check "  nothing after it (no NetworkManager restart)" "$(after_restart)|$(count
 echo "80. offline 2 h with a saved network in range, every attempt failing -> restart"
 new_world disconnected; field_networks; visible "HomeNet 2.4" "HomeNet Guest"; offline_2h; run
 check "tried first, then restarted" "$(ups | cut -d' ' -f1)|$(restarts)" "u24|1"
-check "  logged why" "$(grep -c "offline 121 min with a saved network in range (reconnecting and chip resets didn't help): restarting the Pi" "$WATCHDOG_LOG")" "1"
+check "  logged why" "$(grep -c "every attempt failing for 121 min with a saved network in range (reconnecting and chip resets didn't help): restarting the Pi" "$WATCHDOG_LOG")" "1"
 
 echo "81. same, but the Pi restarted in the last 6 h -> waits"
 new_world disconnected; field_networks; visible "HomeNet 2.4"; offline_2h
@@ -655,7 +661,7 @@ check "  says why" "$(grep -c 'restarted 60 min ago, so not again yet' "$WATCHDO
 
 echo "82. offline less than 2 h -> no restart"
 new_world disconnected; field_networks; visible "HomeNet 2.4"; offline_2h
-sed -i.bak "s/^offline_since=.*/offline_since=$(( $(date +%s) - 4200 ))/" "$WATCHDOG_STATE"; run
+sed -i.bak -e "s/^offline_since=.*/offline_since=$(( $(date +%s) - 4200 ))/" -e "s/^failing_since=.*/failing_since=$(( $(date +%s) - 4200 ))/" "$WATCHDOG_STATE"; run
 check "tried, no restart" "$(ups)|$(restarts)" "u24|0"
 
 echo "83. offline 2 h but no saved network in range -> no restart"
@@ -678,12 +684,12 @@ check "restarts once the screen has been left 10 min" "$(restarts)" "1"
 
 echo "86. stuck connecting 2 h -> restarts the Pi"
 new_world connecting; field_networks
-n=$(date +%s); printf 'connecting_runs=3\noffline_since=%s\nlast_chip_reset=%s\n' $((n - 7300)) "$n" > "$WATCHDOG_STATE"; run
+n=$(date +%s); printf 'connecting_runs=3\noffline_since=%s\nstuck_since=%s\nlast_chip_reset=%s\n' $((n - 7300)) $((n - 7300)) "$n" > "$WATCHDOG_STATE"; run
 check "restarted, and the run stops there" "$(restarts)|$(after_restart)" "1|0"
 
 echo "87. WiFi unavailable 2 h -> restarts the Pi"
 new_world unavailable; field_networks
-n=$(date +%s); printf 'unavailable_runs=2\noffline_since=%s\nlast_chip_reset=%s\n' $((n - 7300)) "$n" > "$WATCHDOG_STATE"; run
+n=$(date +%s); printf 'unavailable_runs=2\noffline_since=%s\nstuck_since=%s\nlast_chip_reset=%s\n' $((n - 7300)) $((n - 7300)) "$n" > "$WATCHDOG_STATE"; run
 check "restarted" "$(restarts)" "1"
 
 echo "88. offline 20+ min -> retries every 3rd run (NetworkManager keeps trying in between)"
@@ -729,6 +735,132 @@ new_world disconnected; field_networks; rm "$W/nm_running"
 echo "$(( $(date +%s) - 3600 )) 1" > "$WATCHDOG_REBOOT_STAMP"; printf 'nm_dead_runs=5\n' > "$WATCHDOG_STATE"
 run
 check "no restart, NetworkManager restarted" "$(restarts)|$(count 'systemctl restart NetworkManager')" "0|1"
+
+echo "93. the scan finds no networks at all, 3 rounds in a row -> the chip counts as stuck"
+new_world disconnected; field_networks           # nothing visible, not even a neighbour
+run; run; run
+check "rounds 1-2: waits" "$(chip_resets)|$(st empty_scans)" "0|2"
+run
+check "round 3: chip reset" "$(chip_resets)|$(st empty_scans)" "1|3"
+check "  says why" "$(grep -c 'no networks at all 3 times in a row' "$WATCHDOG_LOG")|$(grep -c 'no networks at all 3 rounds in a row' "$WATCHDOG_LOG")" "1|1"
+run; run
+check "  next reset waits an hour" "$(chip_resets)" "1"
+n=$(date +%s); sed -i.bak "s/^last_chip_reset=.*/last_chip_reset=$((n - 3700))/" "$WATCHDOG_STATE"; run
+check "  an hour later: another" "$(chip_resets)" "2"
+sed -i.bak -e "s/^failing_since=.*/failing_since=$((n - 7300))/" -e "s/^offline_runs=.*/offline_runs=59/" "$WATCHDOG_STATE"; run
+check "  2 h offline: restarts the Pi" "$(restarts)|$(after_restart)" "1|0"
+new_world disconnected; field_networks; run; run; run
+visible "Neighbor-WiFi"; run
+check "a neighbour shows up -> back to waiting, count cleared" "$(chip_resets)|$(st empty_scans)" "0|0"
+new_world disconnected; field_networks; run; run; run
+visible "HomeNet 2.4"; up_ok u24; run
+check "the home network shows up -> connects, no reset" "$(ups)|$(chip_resets)|$(st empty_scans)" "u24|0|0"
+new_world disconnected; field_networks; run; run; run; run --dry-run
+check "dry run counts nothing" "$(st empty_scans)" "2"
+
+echo "94. the restart time can't be saved (SD card read-only) -> no restart, says why"
+new_world connected; field_networks; cut_off; cut_since 1300 9
+mkdir "$W/ro"; chmod 555 "$W/ro"; export WATCHDOG_REBOOT_STAMP="$W/ro/last_restart"
+run; run
+check "no restart" "$(restarts)" "0"
+check "  says why, once" "$(grep -c "can't save the restart time" "$WATCHDOG_LOG")" "1"
+chmod 755 "$W/ro"; run
+check "  writable again -> restarts" "$(restarts)|$(stamp_count)" "1|1"
+
+echo "95. the WiFi screen opened during a run -> the run stops there"
+new_world disconnected; field_networks; visible "HomeNet 2.4" "HomeNet Guest"; touch "$W/ui_on_up"
+printf 'offline_runs=6\nfailed_kicks=5\n' > "$WATCHDOG_STATE"; run
+check "no second network, no chip reset" "$(ups)|$(chip_resets)" "u24|0"
+check "  says why" "$(grep -c 'the WiFi screen was opened: stopping here' "$WATCHDOG_LOG")" "1"
+new_world connected; field_networks; cut_off; cut_since 240 2; touch "$W/ui_on_up"; run
+check "cut off: the reconnect's own attempt is the last thing" "$(ups)|$(chip_resets)|$(restarts)" "u24|0|0"
+
+echo "96. a chip reset cut short left the driver unloaded -> loaded again at once"
+new_world unavailable; field_networks
+rm -r "$W/sys/module/brcmfmac" "$W/sys/module/brcmfmac_wcc" "$W/sys/class/net/wlan0"
+printf 'last_chip_reset=%s\nchip_resets=1\n' $(( $(date +%s) - 300 )) > "$WATCHDOG_STATE"; run
+check "driver loaded, NetworkManager restarted" "$(chip_resets)|$(count 'systemctl restart NetworkManager')" "1|1"
+check "  says why" "$(grep -c "the WiFi driver isn't loaded" "$WATCHDOG_LOG")" "1"
+check "  not counted as another chip reset" "$(st chip_resets)" "1"
+
+echo "97. the radio won't switch on -> rfkill tried, then the chip reset as usual"
+new_world unavailable; field_networks; echo disabled > "$W/radio"; touch "$W/radio_stuck"
+i=0; while [ $i -lt 5 ]; do run; i=$((i+1)); done
+check "rfkill unblock tried, chip reset on run 5" "$(exact 'rfkill unblock wifi' | awk '$1>=5{print "yes"}')|$(chip_resets)" "yes|1"
+
+echo "98. cut off, offline for hours, then cut off again -> starts from zero, no instant restart"
+new_world connected; field_networks; cut_off
+n=$(date +%s); printf 'cutoff_since=%s\ncutoff_seen=%s\ncutoff_runs=1\n' $((n - 10800)) $((n - 10700)) > "$WATCHDOG_STATE"; run
+check "no restart, counted as a new cut-off" "$(restarts)|$(st cutoff_runs)" "0|1"
+check "  its clock starts now" "$(( $(date +%s) - $(st cutoff_since) < 60 ))" "1"
+printf 'cutoff_since=%s\ncutoff_seen=%s\ncutoff_runs=8\n' $((n - 1000)) $((n - 120)) > "$WATCHDOG_STATE"; run
+check "a cut-off seen 2 min ago still counts -> restart" "$(restarts)" "1"
+
+echo "99. the clock is days ahead of when the outage began (first time sync) -> a fresh outage stays fresh"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; echo "1000.00 0.00" > "$W/uptime"   # up 16 min
+printf 'offline_runs=2\nfailed_kicks=1\noffline_since=760\nfailing_since=760\n' > "$WATCHDOG_STATE"; run
+check "no restart, retried" "$(restarts)|$(ups)" "0|u24"
+check "  still a 4-min outage" "$(st offline_since)|$(st failing_since)" "760|760"
+new_world disconnected; field_networks; visible "HomeNet 2.4"
+printf 'offline_runs=2\nfailed_kicks=1\noffline_since=%s\n' $(( $(date +%s) + 86400 )) > "$WATCHDOG_STATE"; run
+check "times from an older version (clock, not since boot) -> counted as now" "$(restarts)|$(( $(st offline_since) <= $(date +%s) ))" "0|1"
+new_world connected; field_networks; cut_off; cut_since 1300 9
+echo "$(( $(date +%s) + 7200 )) 1" > "$WATCHDOG_REBOOT_STAMP"; run
+check "a restart time from the future: waits, no negative minutes" "$(restarts)|$(grep -c ' -[0-9]* min ago' "$WATCHDOG_LOG")" "0|0"
+
+echo "100. offline 2 h+, restart not allowed -> a chip reset still happens when due"
+new_world disconnected; field_networks; visible "HomeNet 2.4"
+n=$(date +%s); echo "$((n - 3600)) 1" > "$WATCHDOG_REBOOT_STAMP"
+printf 'offline_runs=59\nfailed_kicks=5\noffline_since=%s\nfailing_since=%s\nlast_chip_reset=%s\nchip_resets=1\n' $((n - 7300)) $((n - 7300)) $((n - 7200)) > "$WATCHDOG_STATE"; run
+check "chip reset, no restart" "$(chip_resets)|$(restarts)" "1|0"
+
+echo "101. a healthy run with no restart on record prints nothing"
+new_world connected; field_networks; run
+check "no output, no errors" "$(cat "$W/out")" ""
+
+echo "102. router off 3 h, then back -> no restart on the first failed attempt"
+new_world disconnected; field_networks; visible "Neighbor-WiFi"
+n=$(date +%s); printf 'offline_runs=89\noffline_since=%s\nnone_in_range=1\n' $((n - 10800)) > "$WATCHDOG_STATE"; run
+check "waiting: nothing counted" "$(st failing_since)|$(restarts)" "0|0"
+visible "HomeNet 2.4"; run; run; run
+check "back in range, first attempts fail -> no restart" "$(restarts)|$(ups)" "0|u24"
+check "  failing counted from now" "$(( $(date +%s) - $(st failing_since) < 400 ))" "1"
+new_world connecting; field_networks
+printf 'offline_since=%s\n' $((n - 10800)) > "$WATCHDOG_STATE"; run
+check "router back and NetworkManager connecting -> no restart" "$(restarts)" "0"
+
+echo "103. cut off, restart not allowed yet -> chip reset and reconnects keep going"
+new_world connected; field_networks; cut_off
+echo "$(( $(date +%s) - 3600 )) 1" > "$WATCHDOG_REBOOT_STAMP"
+n=$(date +%s); printf 'cutoff_since=%s\ncutoff_seen=%s\ncutoff_runs=9\nlast_chip_reset=%s\n' $((n - 1300)) $((n - 120)) $((n - 3700)) > "$WATCHDOG_STATE"; run
+check "restart refused, chip reset instead" "$(restarts)|$(chip_resets)" "0|1"
+sed -i.bak "s/^cutoff_runs=.*/cutoff_runs=14/" "$WATCHDOG_STATE"; touch "$W/fixed_by_reconnect"; up_ok u24; run
+check "  run 15: reconnects, which fixes it" "$(ups)|$(grep -c 'reconnected' "$WATCHDOG_LOG")" "u24|1"
+
+echo "104. NetworkManager hung but the WiFi still works -> NetworkManager restarted, not the Pi"
+new_world connected; field_networks; rm "$W/nm_running"
+printf 'nm_dead_runs=5\nlast_nm_restart=%s\n' $(( $(date +%s) - 300 )) > "$WATCHDOG_STATE"; run; run
+check "no restart, says why once" "$(restarts)|$(grep -c 'the WiFi still works, so no restart' "$WATCHDOG_LOG")" "0|1"
+touch "$W/gw_down" "$W/net_down" "$W/arp_down"; echo FAILED > "$W/neigh"; run
+check "  and the WiFi gone too -> restart" "$(restarts)" "1"
+
+echo "105. a chip reset that didn't bring WiFi back isn't logged as a fix"
+new_world connected; field_networks; cut_off; cut_since 540 4
+echo disconnected > "$W/nm_state_after_reset"; run
+check "not 'fixed it'" "$(grep -c 'fixed it' "$WATCHDOG_LOG")" "0"
+
+echo "106. a WiFi screen time from the future (clock went back) -> no long stand-down"
+new_world disconnected; field_networks; visible "HomeNet 2.4"; up_ok u24
+echo $(( $(date +%s) + 7200 )) > "$W/wifi_ui"; run; run
+check "carries on" "$(ups)" "u24"
+
+echo "107. just after a boot -> chip reset and NetworkManager restart allowed (nothing done yet isn't 'done at boot')"
+new_world unavailable; field_networks; echo "300.00 0.00" > "$W/uptime"   # up 5 min
+i=0; while [ $i -lt 5 ]; do run; i=$((i+1)); done
+check "chip reset at run 5" "$(chip_resets)" "1"
+new_world disconnected; field_networks; rm "$W/nm_running" "$W/route"; echo "300.00 0.00" > "$W/uptime"
+run; run
+check "NetworkManager restarted at run 2" "$(count 'systemctl restart NetworkManager')" "1"
 
 echo "45. nmcli calls the fake didn't understand (would mean a wrong command)"
 grep -h "UNHANDLED" "$T"/w*/calls 2>/dev/null | sort -u

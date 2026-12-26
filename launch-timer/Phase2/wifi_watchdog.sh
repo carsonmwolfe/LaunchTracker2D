@@ -41,7 +41,10 @@
 #   at most every 30 minutes       save the driver's reason for one connect attempt
 #                                  to /home/pi/wifi_diag.log
 # A router that's off (no saved network in range) is only waited for: resetting
-# the Pi's side can't bring it back.
+# the Pi's side can't bring it back. But a scan that finds no networks at all,
+# not even a neighbour's, 3 rounds in a row means the chip itself has stopped
+# hearing anything (a stuck chip's scans come back empty), so that counts as a
+# failure: chip reset as above, and the 2-hour restart.
 #
 # And while WiFi shows connected but nothing gets through, not even to the router.
 # On 2026-11-28 a field unit sat like that for 90 minutes ("No route to host" to
@@ -52,10 +55,12 @@
 #   cut off ~9 min (5 runs)        reset the WiFi chip (<= 1 per hour, shared with above)
 #   cut off 15 min                 restart the Pi (the one step that fixed it then)
 #
-# Restarting the Pi is the last step on every path: cut off 15 min; offline
-# 2 hours with a saved network in range and every attempt failing; stuck
-# connecting or WiFi unavailable 2 hours; the chip didn't come back after a
-# reset; NetworkManager not answering (restarted after 4 min, the Pi after 12).
+# Restarting the Pi is the last step on every path: cut off 15 min; every
+# attempt failing for 2 hours with a saved network in range (time spent waiting
+# for a router that's off doesn't count), or the scan hearing nothing that long;
+# stuck connecting or WiFi unavailable 2 hours; the chip didn't come back after a
+# reset; NetworkManager not answering (restarted after 4 min, the Pi after 12
+# unless the WiFi still carries traffic).
 # At most one restart per 6 hours and two per outage, never during an update,
 # and not when the Pi is online over another connection (Ethernet).
 #
@@ -83,6 +88,7 @@ MAX_UNAVAILABLE_RUNS=5    # wlan0 missing/unavailable this long -> chip reset
 CHIP_RESET_MIN_GAP=3600   # seconds between chip resets
 MAX_CHIP_RESETS=3         # chip resets per outage (offline, connecting or unavailable)
 MAX_CANDIDATES=3          # networks tried per round (each waits up to 45s)
+EMPTY_SCAN_ROUNDS=3       # rounds in a row where the scan sees no network at all -> chip is stuck
 SLOW_AFTER_SECS=1200      # offline this long -> reconnect only every SLOW_EVERY runs
 SLOW_EVERY=3
 # Debug bits for the WiFi driver (EVENT|CONN): it then logs the firmware's own
@@ -101,12 +107,15 @@ CHIP_DRIVER_ADDONS="brcmfmac_wcc brcmfmac_cyw brcmfmac_bca"
 # Connected but cut off (see the top)
 CUTOFF_RECONNECT_AFTER=3      # cut-off runs before reconnecting
 CUTOFF_CHIP_RESET_AFTER=5     # cut-off runs before resetting the WiFi chip
+CUTOFF_RECONNECT_EVERY=15     # then reconnect again every this many runs (~30 min) while it lasts
 CUTOFF_REBOOT_AFTER_SECS=900  # cut off this long -> restart the Pi
 CUTOFF_REBOOT_MIN_GAP=21600   # seconds between restarts (every path)
 MAX_RESTARTS=2                # restarts per outage (every path; the count is kept on the SD card)
 REBOOT_STAMP="${WATCHDOG_REBOOT_STAMP:-/home/pi/wifi_watchdog.last_restart}"  # "<epoch> <restarts this outage>", SD card: outlives the restart
 REBOOT_CMD="${WATCHDOG_REBOOT_CMD:-systemctl reboot}"
-WIFI_DEBUGFS="${WATCHDOG_DEBUGFS:-/sys/kernel/debug/ieee80211/phy0}"   # brcmfmac's bus counters
+# brcmfmac's bus counters. The chip's phy number goes up with every chip reset
+# (phy0 -> phy1 ...), so look it up rather than assume phy0.
+WIFI_DEBUGFS="${WATCHDOG_DEBUGFS:-/sys/kernel/debug/ieee80211/$(cat "/sys/class/net/$IFACE/phy80211/name" 2>/dev/null || echo phy0)}"
 # Restarting the Pi, the last step (limited by CUTOFF_REBOOT_MIN_GAP, shared by every path)
 OFFLINE_RESTART_AFTER_SECS=7200   # offline this long, every attempt failing -> restart
 NM_RESTART_AFTER=2                # runs NetworkManager hasn't answered -> restart it
@@ -115,6 +124,8 @@ NM_REBOOT_AFTER=6                 # runs (~12 min) still not answering -> restar
 RESTART_NOTE_GAP=1800             # "not again yet" at most this often
 # server.py writes the time here whenever the WiFi screen is used (memory, not SD)
 WIFI_SCREEN_STAMP="${WATCHDOG_WIFI_UI:-/dev/shm/rangetrack-wifi-screen}"
+UPTIME_FILE="${WATCHDOG_UPTIME:-/proc/uptime}"
+CUTOFF_FORGET_SECS=600            # last cut-off sign older than this -> a new cut-off starts from zero
 WIFI_SCREEN_BUSY_SECS=600         # used this recently -> stand down
 DRY_RUN=0; kick_tried=0
 [ "${1:-}" = "--dry-run" ] && DRY_RUN=1
@@ -143,7 +154,7 @@ run_limited() {
 unescape() { sed -e 's/\\:/:/g' -e 's/\\\\/\\/g'; }
 
 # ── State (key=value lines; parsed, never sourced, so a corrupt file can't run code)
-STATE_KEYS="offline_runs failed_kicks connecting_runs unavailable_runs offline_since last_chip_reset chip_resets none_in_range last_diag fw_debug_on cutoff_runs cutoff_since nm_dead_runs last_nm_restart last_restart_note"
+STATE_KEYS="offline_runs failed_kicks connecting_runs unavailable_runs offline_since last_chip_reset chip_resets none_in_range empty_scans last_diag fw_debug_on cutoff_runs cutoff_since cutoff_seen nm_dead_runs last_nm_restart last_restart_note failing_since stuck_since"
 for k in $STATE_KEYS; do eval "$k=0"; done
 load_state() {
     [ -f "$STATE_FILE" ] || return
@@ -161,8 +172,18 @@ save_state() {
         && mv "$STATE_FILE.tmp" "$STATE_FILE"
 }
 
-# due <last-epoch> <min-gap-seconds>: has enough time passed since <last>?
-due() { [ $(( $(date +%s) - $1 )) -ge "$2" ]; }
+# Times kept in /run are seconds since boot, which never jump. The Pi has no
+# real-time clock: the first time sync after a power cut can move the clock by
+# days, which would make a fresh outage look days old. (/run is emptied at boot,
+# so these never outlive one.) The SD card's restart stamp and the WiFi screen's
+# stamp outlive a boot or come from server.py, so those use the clock ($wall).
+mono() {
+    local u; u=$(cut -d. -f1 "$UPTIME_FILE" 2>/dev/null)
+    case "$u" in ''|*[!0-9]*) date +%s ;; *) echo "$u" ;; esac
+}
+# due <last> <min-gap-seconds>: has enough time passed since <last> (a mono() time)?
+# 0 = never (not "at boot": a chip reset is allowed in the first hour after a boot).
+due() { [ "$1" -eq 0 ] || [ $(( $(mono) - $1 )) -ge "$2" ]; }
 
 # connected | connecting | disconnected | unavailable
 iface_state() {
@@ -210,8 +231,8 @@ candidates() {
 fw_debug_start() {
     fw_debug_old=$(cat "$FW_DEBUG" 2>/dev/null)
     case "$fw_debug_old" in ''|*[!0-9]*) fw_debug_old=0 ;; esac
-    fw_debug_t0=$(date +%s)
-    last_diag=$fw_debug_t0; fw_debug_on=1
+    fw_debug_t0=$(date +%s)   # for journalctl
+    last_diag=$(mono); fw_debug_on=1
     save_state   # so the next run turns it off if this one is cut short
     echo "$FW_DEBUG_LEVEL" > "$FW_DEBUG" 2>/dev/null
 }
@@ -247,11 +268,19 @@ kick() {
     fi
     list=$(candidates)
     if [ -z "$list" ]; then
+        if [ "$DRY_RUN" -eq 0 ] && [ -z "$(run_limited 15 nmcli -t -f BSSID device wifi list ifname "$IFACE" --rescan no 2>/dev/null | head -n 1)" ]; then
+            # Not one network of any kind, hidden ones included
+            empty_scans=$((empty_scans + 1))
+            [ "$empty_scans" -eq "$EMPTY_SCAN_ROUNDS" ] && \
+                log "offline: the scan has found no networks at all $empty_scans times in a row (the chip may be stuck)"
+        else
+            empty_scans=0
+        fi
         [ "$none_in_range" -eq 0 ] && log "offline: no saved network in range (waiting for it)"
         none_in_range=1
         return 1
     fi
-    none_in_range=0
+    none_in_range=0; empty_scans=0
     while IFS="$(printf '\t')" read -r prio _used uuid name; do
         [ -n "$uuid" ] || continue
         [ "$tried" -ge "$MAX_CANDIDATES" ] && break
@@ -260,6 +289,7 @@ kick() {
             log "would connect: \"$name\" (priority $prio)"
             continue
         fi
+        stop_if_screen_opened
         log "offline: connecting \"$name\" (priority $prio)"
         diag=0
         if [ "$tried" -eq 1 ] && [ -w "$FW_DEBUG" ] && due "$last_diag" "$DIAG_MIN_GAP"; then
@@ -296,8 +326,9 @@ chip_addons() {
 
 chip_reset() {
     local addons m i=0
+    stop_if_screen_opened
     log "resetting the WiFi chip ($1)"
-    last_chip_reset=$(date +%s); chip_resets=$((chip_resets + 1))
+    last_chip_reset=$(mono); chip_resets=$((chip_resets + 1))
     save_state   # before the long part, so a run cut short still counts toward the limit
     [ "$DRY_RUN" -eq 1 ] && return
     addons=$(chip_addons)
@@ -441,7 +472,8 @@ cutoff_recheck() {   # cutoff_recheck <step>
     [ "$DRY_RUN" -eq 1 ] && return
     while [ "$i" -lt 9 ] && [ "$(iface_state)" != connected ]; do sleep 5; i=$((i + 1)); done
     sleep 5
-    if link_ok; then log "  the network answers again: $1 fixed it"
+    if [ "$(iface_state)" != connected ]; then log "  WiFi hadn't reconnected 50 s after $1"
+    elif link_ok; then log "  the network answers again: $1 fixed it"
     else log "  still no answer after $1"; fi
 }
 
@@ -460,6 +492,7 @@ cutoff_reconnect() {
     fi
     name=$(prop "$uuid" connection.id)
     if [ "$DRY_RUN" -eq 1 ]; then log "would reconnect \"$name\""; return; fi
+    stop_if_screen_opened
     cutoff_snapshot "before reconnecting"
     log "cut off for $1 min: reconnecting \"$name\""
     if out=$(run_limited 60 nmcli --wait 45 connection up uuid "$uuid" 2>&1); then
@@ -475,7 +508,18 @@ wifi_screen_busy() {
     local t
     t=$(cat "$WIFI_SCREEN_STAMP" 2>/dev/null)
     case "$t" in ''|*[!0-9]*) return 1 ;; esac
-    [ $(( now - t )) -lt "$WIFI_SCREEN_BUSY_SECS" ]
+    # (written up to 10 min "ahead" is fine: a run's own time is from its start)
+    [ $(( wall - t )) -lt "$WIFI_SCREEN_BUSY_SECS" ] && [ $(( t - wall )) -lt "$WIFI_SCREEN_BUSY_SECS" ]
+}
+
+# The WiFi screen was opened while this run was busy: stop and leave it to the user.
+stop_if_screen_opened() {
+    [ "$DRY_RUN" -eq 1 ] && return 0
+    local wall; wall=$(date +%s)
+    wifi_screen_busy || return 0
+    log "the WiFi screen was opened: stopping here"
+    save_state
+    exit 0
 }
 
 # Online over another connection (Ethernet): sets other_dev.
@@ -489,8 +533,9 @@ online_elsewhere() {
 # The restart stamp: "<epoch of the last restart> <restarts this outage>".
 read_stamp() {
     last=0; restarts=0
-    read -r last restarts < "$REBOOT_STAMP" 2>/dev/null
+    { read -r last restarts < "$REBOOT_STAMP"; } 2>/dev/null
     case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    [ "$last" -gt "$wall" ] && last=$wall   # written before the clock went back: count it as just now
     case "$restarts" in ''|*[!0-9]*) restarts=0 ;; esac
 }
 
@@ -509,9 +554,9 @@ restart_pi() {
         fi
         return 1
     fi
-    if ! due "$last" "$CUTOFF_REBOOT_MIN_GAP"; then
+    if [ $(( wall - last )) -lt "$CUTOFF_REBOOT_MIN_GAP" ]; then
         if due "$last_restart_note" "$RESTART_NOTE_GAP"; then   # once every ~30 min, not every run
-            log "$1; the Pi was restarted $(( (now - last) / 60 )) min ago, so not again yet"
+            log "$1; the Pi was restarted $(( (wall - last) / 60 )) min ago, so not again yet"
             last_restart_note=$now
         fi
         return 1
@@ -529,8 +574,19 @@ restart_pi() {
         return 1
     fi
     if [ "$DRY_RUN" -eq 1 ]; then log "would restart the Pi"; return 1; fi
+    # The stamp is what limits restarts, so no stamp, no restart: a worn SD card
+    # that went read-only would otherwise restart the Pi every 15 min.
+    local n=$((restarts + 1))
+    { echo "$wall $n" > "$REBOOT_STAMP.tmp" && mv -f "$REBOOT_STAMP.tmp" "$REBOOT_STAMP"; } 2>/dev/null
+    read_stamp
+    if [ "$last" != "$wall" ] || [ "$restarts" != "$n" ]; then
+        if due "$last_restart_note" "$RESTART_NOTE_GAP"; then
+            log "$1; can't save the restart time on the SD card (read-only or full?), so no restart"
+            last_restart_note=$now
+        fi
+        return 1
+    fi
     log "$1 ($2): restarting the Pi"
-    echo "$now $((restarts + 1))" > "$REBOOT_STAMP" 2>/dev/null
     cutoff_runs=0; cutoff_since=0
     save_state
     sync
@@ -555,23 +611,33 @@ check_cutoff() {
     if link_ok; then
         [ "$cutoff_since" -gt 0 ] && log "the network answers again (was cut off ~$(( (now - cutoff_since) / 60 )) min)"
         [ "$DRY_RUN" -eq 1 ] && log "the network answers"
-        cutoff_runs=0; cutoff_since=0
+        cutoff_runs=0; cutoff_since=0; cutoff_seen=0
         outage_over
         return
     fi
+    # Last seen cut off long ago (offline in between, say): this is a new one,
+    # so it gets the reconnect and chip reset again before any restart.
+    # (0 = state from an older version: carry on as before)
+    if [ "$cutoff_since" -gt 0 ] && [ "$cutoff_seen" -gt 0 ] && [ $(( now - cutoff_seen )) -gt "$CUTOFF_FORGET_SECS" ]; then
+        cutoff_runs=0; cutoff_since=0
+    fi
     cutoff_runs=$((cutoff_runs + 1))
     [ "$cutoff_since" -eq 0 ] && cutoff_since=$now
+    cutoff_seen=$now
     local mins=$(( (now - cutoff_since) / 60 ))
     if [ "$cutoff_runs" -eq 1 ]; then
         log "connected, but the router doesn't answer"
         cutoff_snapshot "just noticed"
     fi
-    if [ $(( now - cutoff_since )) -ge "$CUTOFF_REBOOT_AFTER_SECS" ]; then
-        cutoff_restart "$mins"
+    # A restart that isn't allowed yet falls through: the chip reset (hourly) and a
+    # reconnect every ~30 min keep going until it is.
+    if [ $(( now - cutoff_since )) -ge "$CUTOFF_REBOOT_AFTER_SECS" ] && cutoff_restart "$mins"; then
+        :   # not reached: restart_pi doesn't return when it restarts
     elif [ "$cutoff_runs" -ge "$CUTOFF_CHIP_RESET_AFTER" ] && due "$last_chip_reset" "$CHIP_RESET_MIN_GAP"; then
         chip_reset "connected but cut off for $mins min"
         cutoff_recheck "the chip reset"
-    elif [ "$cutoff_runs" -eq "$CUTOFF_RECONNECT_AFTER" ] || [ "$DRY_RUN" -eq 1 ]; then
+    elif [ "$cutoff_runs" -eq "$CUTOFF_RECONNECT_AFTER" ] || [ $(( cutoff_runs % CUTOFF_RECONNECT_EVERY )) -eq 0 ] \
+         || [ "$DRY_RUN" -eq 1 ]; then
         cutoff_reconnect "$mins"
     fi
 }
@@ -590,7 +656,14 @@ if [ "$fw_debug_on" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then
     log "turned the WiFi driver's debug log back off (the last run was cut short)"
 fi
 
-now=$(date +%s)
+now=$(mono); wall=$(date +%s)
+
+# A time in /run later than now: written by an older version (clock times, not
+# seconds since boot). Count it as now.
+for k in offline_since failing_since stuck_since cutoff_since cutoff_seen last_chip_reset last_nm_restart last_diag last_restart_note; do
+    eval "v=\$$k"
+    [ "$v" -gt "$now" ] && eval "$k=$now"
+done
 
 # Someone is setting up WiFi on the screen: leave everything to them.
 if wifi_screen_busy; then
@@ -606,13 +679,34 @@ if [ "$DRY_RUN" -eq 0 ] && grep -q '^break_until=[1-9]' "$STATE_FILE" 2>/dev/nul
     log "auto-connect switched back on (left off by an older version's pause)"
 fi
 
+# A chip reset cut short (the run killed between unloading and loading the
+# driver) leaves no WiFi at all: load it again now, not after the hour's wait.
+if [ "$DRY_RUN" -eq 0 ] && [ -d "$SYS_MODULE" ] && [ ! -d "$SYS_MODULE/$CHIP_DRIVER" ] \
+   && ! due "$last_chip_reset" "$CHIP_RESET_MIN_GAP"; then
+    log "the WiFi driver isn't loaded (the last chip reset was cut short): loading it"
+    if run_limited 30 modprobe "$CHIP_DRIVER"; then
+        rfkill unblock wifi 2>/dev/null
+        run_limited 60 systemctl restart NetworkManager
+    else
+        log "  could not load $CHIP_DRIVER"
+    fi
+    save_state
+    exit 0
+fi
+
 if ! run_limited 15 nmcli -t general status >/dev/null 2>&1; then
     # Hung or stopped. systemd restarts it only if it crashes, so restart it here,
     # then the Pi if that doesn't help (or isn't allowed: then NetworkManager again).
     nm_dead_runs=$((nm_dead_runs + 1))
     log "NetworkManager not responding (run $nm_dead_runs)"
-    [ "$nm_dead_runs" -ge "$NM_REBOOT_AFTER" ] \
-        && restart_pi "NetworkManager not responding for ~$(( nm_dead_runs * 2 )) min" "restarting it didn't help"
+    # (not while the WiFi still carries traffic: ip and ping don't need NetworkManager)
+    if [ "$nm_dead_runs" -ge "$NM_REBOOT_AFTER" ]; then
+        if [ -n "$(run_limited 5 ip -4 route show default dev "$IFACE" 2>/dev/null)" ] && link_ok; then
+            [ "$nm_dead_runs" -eq "$NM_REBOOT_AFTER" ] && log "  the WiFi still works, so no restart"
+        else
+            restart_pi "NetworkManager not responding for ~$(( nm_dead_runs * 2 )) min" "restarting it didn't help"
+        fi
+    fi
     if [ "$nm_dead_runs" -ge "$NM_RESTART_AFTER" ] && due "$last_nm_restart" "$NM_RESTART_MIN_GAP"; then
         log "  restarting NetworkManager"
         last_nm_restart=$now
@@ -638,17 +732,19 @@ while pgrep -x nmcli >/dev/null 2>&1; do
 done
 
 state=$(iface_state)
-now=$(date +%s)
+now=$(mono); wall=$(date +%s)
 [ "$DRY_RUN" -eq 1 ] && log "dry run: $IFACE is $state (offline_runs=$offline_runs failed_kicks=$failed_kicks chip_resets=$chip_resets)"
 
 offline_for() { [ $(( now - offline_since )) -ge "$1" ]; }
+failing_for() { [ $(( now - failing_since )) -ge "$1" ]; }   # attempts failing (or the chip hearing nothing) this long
+stuck_for()   { [ $(( now - stuck_since )) -ge "$1" ]; }     # connecting or unavailable without a break this long
 chip_reset_allowed() { due "$last_chip_reset" "$CHIP_RESET_MIN_GAP" && [ "$chip_resets" -lt "$MAX_CHIP_RESETS" ]; }
 
 case "$state" in
     connected)
         [ "$offline_since" -gt 0 ] && log "back online (offline ~$(( (now - offline_since) / 60 )) min)"
         offline_runs=0; failed_kicks=0; connecting_runs=0; unavailable_runs=0; offline_since=0
-        chip_resets=0; none_in_range=0
+        chip_resets=0; none_in_range=0; empty_scans=0; failing_since=0; stuck_since=0
         if [ "$DRY_RUN" -eq 1 ]; then
             log "connected. If it went offline, it would try:"
             kick
@@ -658,15 +754,16 @@ case "$state" in
     connecting)
         connecting_runs=$((connecting_runs + 1)); unavailable_runs=0
         [ "$offline_since" -eq 0 ] && offline_since=$now
+        [ "$stuck_since" -eq 0 ] && stuck_since=$now
         if [ "$connecting_runs" -ge "$MAX_CONNECTING_RUNS" ] && chip_reset_allowed; then
             chip_reset "stuck connecting for $connecting_runs runs"
             connecting_runs=0
-        elif offline_for "$OFFLINE_RESTART_AFTER_SECS"; then
-            restart_pi "stuck connecting for $(( (now - offline_since) / 60 )) min" "chip resets didn't help"
+        elif stuck_for "$OFFLINE_RESTART_AFTER_SECS"; then
+            restart_pi "stuck connecting for $(( (now - stuck_since) / 60 )) min" "chip resets didn't help"
         fi
         ;;
     disconnected)
-        connecting_runs=0; unavailable_runs=0
+        connecting_runs=0; unavailable_runs=0; stuck_since=0
         offline_runs=$((offline_runs + 1))
         [ "$offline_since" -eq 0 ] && offline_since=$now
         if [ "$DRY_RUN" -eq 0 ] && [ "$offline_runs" -lt "$GRACE_RUNS" ]; then
@@ -674,32 +771,46 @@ case "$state" in
         elif [ "$DRY_RUN" -eq 0 ] && offline_for "$SLOW_AFTER_SECS" && [ $(( offline_runs % SLOW_EVERY )) -ne 0 ]; then
             :   # a long outage: only every SLOW_EVERY-th run (NetworkManager keeps trying)
         elif kick; then
-            [ "$DRY_RUN" -eq 0 ] && failed_kicks=0
+            [ "$DRY_RUN" -eq 0 ] && { failed_kicks=0; failing_since=0; }
         elif [ "$kick_tried" -gt 0 ]; then
             # A saved network is in range, but every attempt failed
             failed_kicks=$((failed_kicks + 1))
-            if offline_for "$OFFLINE_RESTART_AFTER_SECS"; then
-                restart_pi "offline $(( (now - offline_since) / 60 )) min with a saved network in range" \
+            [ "$failing_since" -eq 0 ] && failing_since=$now
+            # restart_pi returns only if it doesn't restart; then a chip reset may still help
+            failing_for "$OFFLINE_RESTART_AFTER_SECS" && \
+                restart_pi "every attempt failing for $(( (now - failing_since) / 60 )) min with a saved network in range" \
                            "reconnecting and chip resets didn't help"
-            elif [ "$failed_kicks" -ge "$CHIP_RESET_AFTER" ] && chip_reset_allowed; then
+            if [ "$failed_kicks" -ge "$CHIP_RESET_AFTER" ] && chip_reset_allowed; then
                 chip_reset "$failed_kicks reconnect rounds failed"
                 failed_kicks=0
             fi
-        fi   # nothing saved in range: wait for it (nothing on the Pi's side to reset)
+        elif [ "$empty_scans" -ge "$EMPTY_SCAN_ROUNDS" ]; then
+            # The chip hears nothing at all: it's stuck, not the router being off
+            [ "$failing_since" -eq 0 ] && failing_since=$now
+            failing_for "$OFFLINE_RESTART_AFTER_SECS" && \
+                restart_pi "the scan has found no networks at all for $(( (now - failing_since) / 60 )) min" \
+                           "chip resets didn't help"
+            chip_reset_allowed && chip_reset "the scan found no networks at all $empty_scans rounds in a row"
+        elif [ "$DRY_RUN" -eq 0 ] && [ "$none_in_range" -eq 1 ]; then
+            failing_since=0   # nothing saved in range, others seen: wait for it (nothing on the Pi's side to reset)
+        fi
         ;;
     unavailable)
         unavailable_runs=$((unavailable_runs + 1))
         [ "$offline_since" -eq 0 ] && offline_since=$now
+        [ "$stuck_since" -eq 0 ] && stuck_since=$now
         # A kiosk's WiFi radio should never be off (and a reset wouldn't turn it
         # back on: NetworkManager remembers the radio state).
         if [ "$(run_limited 10 nmcli radio wifi 2>/dev/null)" = "disabled" ]; then
             log "WiFi radio was switched off — turning it on"
-            [ "$DRY_RUN" -eq 0 ] && run_limited 10 nmcli radio wifi on
-        elif [ "$unavailable_runs" -ge "$MAX_UNAVAILABLE_RUNS" ] && chip_reset_allowed; then
+            [ "$DRY_RUN" -eq 0 ] && { rfkill unblock wifi 2>/dev/null; run_limited 10 nmcli radio wifi on; }
+        fi
+        # (still off after 5 runs: the chip reset and restart below as usual)
+        if [ "$unavailable_runs" -ge "$MAX_UNAVAILABLE_RUNS" ] && chip_reset_allowed; then
             chip_reset "$IFACE unavailable for $unavailable_runs runs"
             unavailable_runs=0
-        elif offline_for "$OFFLINE_RESTART_AFTER_SECS"; then
-            restart_pi "WiFi unavailable for $(( (now - offline_since) / 60 )) min" "chip resets didn't help"
+        elif stuck_for "$OFFLINE_RESTART_AFTER_SECS"; then
+            restart_pi "WiFi unavailable for $(( (now - stuck_since) / 60 )) min" "chip resets didn't help"
         fi
         ;;
 esac
