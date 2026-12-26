@@ -12,6 +12,7 @@ import threading
 import time
 import requests
 import json
+import re
 import hashlib
 import subprocess
 from datetime import datetime, timezone, timedelta
@@ -909,6 +910,59 @@ def _os_freeze():
 
 _os_info = {}
 _freeze = {'at': 0, 'val': None}
+
+# ── SD card early warning (Mission Control's SD card row) ───────────────────────
+_CARD_MAKERS = {0x03: 'SanDisk', 0x1b: 'Samsung', 0x02: 'Kingston', 0x41: 'Kingston', 0x9f: 'Kingston',
+                0x74: 'Transcend', 0x27: 'Phison', 0x28: 'Lexar', 0x76: 'PNY', 0x82: 'Sony'}
+# Kernel lines that mean the card or the filesystem on it is failing. Not the normal
+# start-up lines (e.g. "mmc0: host does not support reading read-only switch").
+_CARD_ERR = re.compile(r'(mmc0|mmcblk0)\S*:? .*(error|timeout|timed out|CRC|stuck|reset|failed)'
+                       r'|I/O error, dev mmcblk0|Buffer I/O error on dev mmcblk0'
+                       r'|EXT4-fs (error|warning) \(device mmcblk0', re.I)
+# Start-up disk check lines that are routine after a power cut, not repairs
+_FSCK_ROUTINE = re.compile(r'^(Log of fsck|e2fsck |[A-Z][a-z]{2} [A-Z][a-z]{2} |-+$)|recovering journal'
+                           r'|Setting free (inodes|blocks) count|: clean,|Clearing orphaned inode')
+_card_boot = {}                          # read once per start-up
+_card_kernel = {'at': 0, 'val': None}    # kernel log scan, every 10 min
+
+def _card_health():
+    """The SD card's condition: make, model and age; the filesystem's own error counter;
+    card errors in the kernel log since start-up; whether this start-up followed a power
+    cut and whether its disk check had to repair anything; and the total ever written."""
+    dev, fs = '/sys/block/mmcblk0/device/', '/sys/fs/ext4/mmcblk0p2/'
+    if not os.path.isdir(dev):
+        return None                      # not booted from an SD card
+    if not _card_boot:
+        c = {'model': _read(dev + 'name').strip(), 'made': _read(dev + 'date').strip()}
+        try:
+            mid = int(_read(dev + 'manfid'), 16)
+            c['maker'] = _CARD_MAKERS.get(mid, f'0x{mid:02x}')
+        except ValueError:
+            pass
+        # the start-up disk check (fsck in the initramfs) logs to a root-only file
+        log = subprocess.run(['sudo', '-n', 'cat', '/run/initramfs/fsck.log'],
+                             capture_output=True, text=True, timeout=5).stdout
+        if log:
+            c['power_cut_start'] = 'recovering journal' in log
+            c['disk_check_fixed'] = sum(1 for l in log.splitlines() if l.strip() and not _FSCK_ROUTINE.search(l))
+        _card_boot.update({k: v for k, v in c.items() if v not in ('', None)})
+    c = dict(_card_boot)
+    for key, name in (('fs_errors', 'errors_count'), ('fs_warnings', 'warning_count')):
+        v = _read(fs + name).strip()
+        if v.isdigit():
+            c[key] = int(v)
+    v = _read(fs + 'lifetime_write_kbytes').strip()
+    if v.isdigit():
+        c['written_gb'] = round(int(v) / 1e6, 1)
+    now = time.time()
+    if now - _card_kernel['at'] > 600:
+        _card_kernel['at'] = now
+        out = subprocess.run(['journalctl', '-k', '-b', '-q', '--no-pager', '-o', 'cat'],
+                             capture_output=True, text=True, timeout=20).stdout
+        _card_kernel['val'] = sum(1 for l in out.splitlines() if _CARD_ERR.search(l))
+    if _card_kernel['val'] is not None:
+        c['io_errors'] = _card_kernel['val']
+    return c
 _browser_mem = {'at': 0, 'val': None}
 
 def _health_details():
@@ -949,6 +1003,7 @@ def _health_details():
         u = json.loads(_read('/home/pi/.rangetrack_update_status') or 'null')
         return {k: str(u.get(k, ''))[:80] for k in ('time', 'result', 'version', 'detail')} if isinstance(u, dict) else None
     add('update', update)
+    add('card', _card_health)
     if not _os_info:
         rel = dict(l.split('=', 1) for l in _read('/etc/os-release').splitlines() if '=' in l)
         _os_info.update(kernel=os.uname().release, arch=os.uname().machine,
