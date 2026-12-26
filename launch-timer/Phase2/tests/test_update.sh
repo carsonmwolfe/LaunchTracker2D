@@ -237,6 +237,80 @@ check "back on the older version" "$(head_is)" "$V2"
 check "status rolled_back (not unhealthy)" "$(status)" "rolled_back"
 end_unit
 
+echo "11. power cut left a code file empty on an up-to-date unit -> put back, app restarted"
+new_unit; : > "$RT_REPO/launch-timer/Phase2/static/js/app.js"; PID_BEFORE=$(cat "$W/server.pid"); run
+check "exit 0" "$(cat "$W/rc")" "0"
+check "says so" "$(grep -c 'Code files differ from the installed version' "$W/out")" "1"
+check "file restored" "$(grep -c '// app' "$RT_REPO/launch-timer/Phase2/static/js/app.js")" "1"
+check "app restarted" "$([ "$(cat "$W/server.pid")" != "$PID_BEFORE" ] && echo yes)" "yes"
+check "status repaired" "$(status)" "repaired"
+check "settings kept" "$(cat "$RT_REPO/launch-timer/Phase2/settings.json")" '{"brightness": 7}'
+PID_BEFORE=$(cat "$W/server.pid"); run
+check "next run: nothing to repair, app left alone" "$(grep -c 'differ' "$W/out")/$([ "$(cat "$W/server.pid")" = "$PID_BEFORE" ] && echo same)" "0/same"
+end_unit
+
+echo "12. the execute bit units add isn't counted as damage"
+new_unit; chmod +x "$RT_REPO/launch-timer/Phase2/update.sh" "$RT_REPO/launch-timer/Phase2/start.sh"; run
+check "no repair" "$(grep -c 'differ' "$W/out")" "0"
+end_unit
+
+echo "13. git's index damaged -> rebuilt, and the update still installs"
+new_unit; V2=$(commit_version good); head -c 100 /dev/urandom > "$RT_REPO/.git/index"; run
+check "says so" "$(grep -c "index is damaged" "$W/out")" "1"
+check "updated" "$(head_is)" "$V2"
+check "server runs it" "$(serving)" "${V2:0:7}"
+end_unit
+
+echo "14. lock file left by a cut mid-write -> removed, the update installs"
+new_unit; V2=$(commit_version good); touch "$RT_REPO/.git/index.lock"; touch -t 202001010000 "$RT_REPO/.git/index.lock"; run
+check "says so" "$(grep -c 'Removing git lock files' "$W/out")" "1"
+check "updated" "$(head_is)" "$V2"
+end_unit
+
+echo "15. git's stored code damaged -> fresh copy downloaded, settings kept, app runs it"
+new_unit; echo '{"brightness": 9}' > "$RT_REPO/launch-timer/Phase2/settings.json.bak"
+rm -rf "$RT_REPO/.git/objects/pack" "$RT_REPO/.git/objects/"??; run
+check "exit 0" "$(cat "$W/rc")" "0"
+check "says so" "$(grep -c 'downloading a fresh copy' "$W/out")" "1"
+check "git works again" "$(git -C "$RT_REPO" rev-parse HEAD)" "$V1"
+check "settings kept" "$(cat "$RT_REPO/launch-timer/Phase2/settings.json")" '{"brightness": 7}'
+check "settings backup kept" "$(cat "$RT_REPO/launch-timer/Phase2/settings.json.bak")" '{"brightness": 9}'
+check "server runs it" "$(serving)" "${V1:0:7}"
+check "no leftovers" "$(ls -d "$RT_REPO".* 2>/dev/null)" ""
+check "status repaired" "$(status)" "repaired"
+end_unit
+
+echo "16. damaged git and no internet -> nothing deleted, tries again next run"
+new_unit; rm -rf "$RT_REPO/.git/objects/pack" "$RT_REPO/.git/objects/"??
+mv "$W/origin.git" "$W/origin.off"; run
+check "says why" "$(grep -c "couldn't download a fresh copy" "$W/out")" "1"
+check "code folder still there" "$([ -s "$RT_REPO/launch-timer/Phase2/server.py" ] && echo yes)" "yes"
+check "server still running" "$(serving)" "${V1:0:7}"
+mv "$W/origin.off" "$W/origin.git"; run
+check "next run with internet: repaired" "$(git -C "$RT_REPO" rev-parse HEAD)" "$V1"
+end_unit
+
+echo "17. start-up check: added to crontab once, only next to the hourly update"
+new_unit; printf '0 * * * * bash %s/launch-timer/Phase2/update.sh >> %s/update.log 2>&1\n' "$RT_REPO" "$RT_HOME" > "$W/crontab"; run
+check "added" "$(grep -c '^@reboot.*update.sh' "$W/crontab")" "1"
+check "hourly line kept" "$(grep -c '^0 \* \* \* \*' "$W/crontab")" "1"
+run
+check "not added twice" "$(grep -c '^@reboot' "$W/crontab")" "1"
+check "quiet when present" "$(grep -c 'start-up code check' "$W/out")" "0"
+: > "$W/crontab"; run
+check "no crontab update line -> crontab left alone" "$(cat "$W/crontab")" ""
+end_unit
+
+echo "18. the start-up line repairs an empty update.sh before running it"
+new_unit; printf '0 * * * * bash %s/launch-timer/Phase2/update.sh\n' "$RT_REPO" > "$W/crontab"; run
+BOOT=$(grep '^@reboot' "$W/crontab" | sed 's/^@reboot sleep 60; //')
+: > "$RT_REPO/launch-timer/Phase2/update.sh"; : > "$RT_REPO/launch-timer/Phase2/server.py"
+PATH="$T/bin:$PATH" sh -c "$BOOT"
+check "update.sh back" "$(bash -n "$RT_REPO/launch-timer/Phase2/update.sh" && [ -s "$RT_REPO/launch-timer/Phase2/update.sh" ] && echo valid)" "valid"
+check "and it then repaired server.py" "$([ -s "$RT_REPO/launch-timer/Phase2/server.py" ] && echo yes)" "yes"
+check "server runs" "$(serving)" "${V1:0:7}"
+end_unit
+
 echo
 echo "passed: $PASS   failed: $FAIL"
 [ "$FAIL" -eq 0 ]

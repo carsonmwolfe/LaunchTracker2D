@@ -17,6 +17,11 @@ if [ -f "$RT_HOME/.rangetrack_branch" ]; then
     BRANCH=$(tr -d '[:space:]' < "$RT_HOME/.rangetrack_branch")
 fi
 LOG_PREFIX="[$(date '+%Y-%m-%d %H:%M:%S')]"
+# Where a fresh copy of the code comes from if git on the card is damaged beyond repair
+# (used only when the checkout's own record of it can't be read).
+REPO_URL="${RT_REPO_URL:-https://github.com/carsonmwolfe/LaunchTracker2D.git}"
+# The unit's own files in the app folder: git doesn't track them, a fresh copy keeps them.
+OWN_FILES="settings.json settings.json.bak data_cache.json data_cache_year.json email_config.json t0_history.json"
 UPDATE_LOG="$RT_HOME/.rangetrack_updates.json"
 PENDING="$RT_HOME/.rangetrack_update_pending"     # "<from> <to>" while a new version is unproven
 BAD_LIST="$RT_HOME/.rangetrack_bad_versions"      # versions that failed their health check
@@ -172,6 +177,18 @@ if CURRENT_CRON=$(crontab -l 2>/dev/null) && echo "$CURRENT_CRON" | grep -q "ran
         && echo "$LOG_PREFIX Removed nightly 4am reboot from crontab"
 fi
 
+# ── Check the code a minute after every start-up, not just hourly ─────────────────
+# So a power cut that damaged the code is repaired at the next start-up instead of up to
+# an hour later. The line checks update.sh itself first: if the cut left it empty or
+# broken, it's put back from git before it runs. Only a crontab that was read
+# successfully and already has the hourly update is rewritten.
+BOOT_LINE="@reboot sleep 60; cd $REPO_DIR && { [ -s launch-timer/Phase2/update.sh ] && bash -n launch-timer/Phase2/update.sh || git checkout -f HEAD -- launch-timer/Phase2/update.sh; }; bash launch-timer/Phase2/update.sh >> $RT_HOME/update.log 2>&1"
+if CURRENT_CRON=$(crontab -l 2>/dev/null) && echo "$CURRENT_CRON" | grep -q '^[^#].*update\.sh' \
+        && ! echo "$CURRENT_CRON" | grep -qxF "$BOOT_LINE"; then
+    { echo "$CURRENT_CRON" | grep -v '^@reboot.*update\.sh'; echo "$BOOT_LINE"; } | crontab - \
+        && echo "$LOG_PREFIX Added the start-up code check to crontab"
+fi
+
 # ── WiFi watchdog ──────────────────────────────────────────────────────────────
 # Reconnects when NetworkManager has given up on every network (see
 # wifi_watchdog.sh). Also runs on every hourly check, before the up-to-date exit,
@@ -210,11 +227,83 @@ fi
 
 cd "$REPO_DIR" || { echo "$LOG_PREFIX ERROR: cannot cd to $REPO_DIR"; exit 1; }
 
-# Check git is working
-if ! git status --short > /dev/null 2>&1; then
-    echo "$LOG_PREFIX ERROR: git not working in $REPO_DIR — aborting"
-    exit 1
-fi
+# ── Repair the code if a power cut damaged it ──────────────────────────────────
+# A cut while git is writing (an update, or the hourly check refreshing its index) can
+# leave a code file empty or half-written, git's index damaged, or git's stored copy
+# of the code damaged. git then failed every hour from then on, or worse, git was fine
+# but a file the app needs was empty and every run stopped at "already up to date".
+# Every run (hourly, and a minute after every start-up) now checks, in this order:
+#   1. git's index damaged: rebuilt from the installed version (no download needed)
+#   2. code files that differ from the installed version: put back from git's copy,
+#      then the app restarts on the repaired files
+#   3. git's own copy damaged: a fresh copy is downloaded beside it, this unit's own
+#      files (settings, saved data) are carried over, and the two are swapped
+# File modes are ignored: units add the execute bit that git doesn't store.
+GIT="git -c core.fileMode=false"
+
+fresh_copy() {  # <why>
+    local url new="$REPO_DIR.new" old="$REPO_DIR.damaged" f
+    echo "$LOG_PREFIX git's copy of the code is damaged ($1): downloading a fresh copy"
+    url=$(git -C "$REPO_DIR" config --get remote.origin.url 2>/dev/null)
+    rm -rf "$new"
+    if ! git clone -q --branch "$BRANCH" "${url:-$REPO_URL}" "$new" 2>&1 | sed "s/^/$LOG_PREFIX /" \
+            || ! git -C "$new" rev-parse -q --verify HEAD >/dev/null; then
+        rm -rf "$new"
+        echo "$LOG_PREFIX ERROR: couldn't download a fresh copy (no internet?); trying again next run"
+        return 1
+    fi
+    for f in $OWN_FILES; do
+        [ -s "$REPO_DIR/launch-timer/Phase2/$f" ] && cp -p "$REPO_DIR/launch-timer/Phase2/$f" "$new/launch-timer/Phase2/$f"
+    done
+    chmod +x "$new/launch-timer/Phase2/update.sh" "$new/launch-timer/Phase2/start.sh"
+    sync
+    rm -rf "$old"
+    if ! mv "$REPO_DIR" "$old"; then
+        rm -rf "$new"; echo "$LOG_PREFIX ERROR: couldn't move the damaged copy aside"; return 1
+    fi
+    if ! mv "$new" "$REPO_DIR"; then
+        mv "$old" "$REPO_DIR"; echo "$LOG_PREFIX ERROR: couldn't put the fresh copy in place"; return 1
+    fi
+    sync
+    rm -rf "$old"
+    cd "$REPO_DIR" || return 1
+    echo "$LOG_PREFIX Fresh copy installed ($(git rev-parse --short HEAD)); unit's settings kept"
+    write_status repaired "$(git rev-parse --short HEAD)" "fresh copy of the code after damage: $1"
+    restart_app
+}
+
+repair_code() {
+    local changed locks
+    # A cut mid-write leaves git's lock files behind, and git then refuses every change
+    # ("index.lock: File exists"). This run holds the update lock, so any left are stale.
+    locks=$(find .git -maxdepth 4 -name '*.lock' -mmin +2 2>/dev/null)
+    if [ -n "$locks" ]; then
+        echo "$LOG_PREFIX Removing git lock files left by an interrupted write: $(echo $locks)"
+        rm -f $locks
+    fi
+    if ! git rev-parse -q --verify 'HEAD^{commit}' >/dev/null 2>&1 || ! git cat-file -e 'HEAD^{tree}' 2>/dev/null; then
+        fresh_copy "the installed version can't be read"; return
+    fi
+    if ! $GIT status --porcelain --untracked-files=no >/dev/null 2>&1; then
+        echo "$LOG_PREFIX git's index is damaged (power cut?): rebuilding it"
+        rm -f .git/index .git/index.lock
+        if ! git reset -q 2>/dev/null || ! $GIT status --porcelain --untracked-files=no >/dev/null 2>&1; then
+            fresh_copy "the index couldn't be rebuilt"; return
+        fi
+    fi
+    changed=$($GIT status --porcelain --untracked-files=no 2>/dev/null)
+    [ -z "$changed" ] && return 0
+    echo "$LOG_PREFIX Code files differ from the installed version (power cut?): $(echo "$changed" | awk '{ print $NF }' | head -5 | tr '\n' ' ')- putting them back"
+    cp "$REPO_DIR/launch-timer/Phase2/settings.json" "$RT_TMP/rangetrack_settings.bak" 2>/dev/null
+    if ! $GIT reset -q --hard HEAD 2>&1 | sed "s/^/$LOG_PREFIX /" || [ -n "$($GIT status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+        fresh_copy "files couldn't be restored from it"; return
+    fi
+    sync
+    chmod +x "$REPO_DIR/launch-timer/Phase2/update.sh" "$REPO_DIR/launch-timer/Phase2/start.sh"
+    write_status repaired "$(git rev-parse --short HEAD)" "code files put back after damage"
+    restart_app
+}
+repair_code
 
 # ── Finish an unproven update ──────────────────────────────────────────────────
 # A run cut off (power loss, reboot, killed) after installing a new version but before
@@ -252,6 +341,11 @@ fi
 
 echo "$LOG_PREFIX Fetching origin/$BRANCH..."
 if ! git fetch origin "$BRANCH" --quiet 2>&1; then
+    # GitHub answering while the fetch fails means git's copy on the card is damaged
+    if git ls-remote --exit-code "$(git config --get remote.origin.url 2>/dev/null || echo "$REPO_URL")" "$BRANCH" >/dev/null 2>&1; then
+        fresh_copy "the download failed although GitHub answers"
+        exit 0
+    fi
     echo "$LOG_PREFIX ERROR: git fetch failed — no internet? Skipping update."
     exit 1
 fi
@@ -288,14 +382,16 @@ cp "$REPO_DIR/launch-timer/Phase2/settings.json" "$RT_TMP/rangetrack_settings.ba
 # Hard reset — always matches remote exactly, no conflicts possible.
 # PENDING marks the new version as unproven until its health check passes.
 echo "$FROM $REMOTE" > "$PENDING"
+sync "$PENDING" 2>/dev/null || sync   # on the card before any code changes, so a cut mid-update still gets the health check
 git reset --hard "origin/$BRANCH"
 RESET_EXIT=$?
 sync   # the SD card journal is written every 60 s; make the new files safe from a power cut now
 
 if [ $RESET_EXIT -ne 0 ]; then
-    echo "$LOG_PREFIX ERROR: git reset --hard failed (exit $RESET_EXIT) — aborting"
+    echo "$LOG_PREFIX ERROR: git reset --hard failed (exit $RESET_EXIT)"
     rm -f "$PENDING"
-    exit 1
+    fresh_copy "installing the new version failed"   # lands on the new version itself
+    exit 0
 fi
 
 # Restore user settings if the reset removed them (transition update)
@@ -439,9 +535,13 @@ done
 
 # ── Clear cache + restart ──────────────────────────────────────────────────────
 
-# Rotate server log — keep last 500 lines to prevent SD card fill
+# Rotate server log — keep last 500 lines to prevent SD card fill. The copy is written
+# beside it and flushed to the card before the rename: it used to be made in /tmp (RAM)
+# and copied across, and a power cut within the next minute left server.log empty.
 if [ -f "$RT_HOME/server.log" ]; then
-    tail -500 "$RT_HOME/server.log" > "$RT_TMP/server.log.tmp" && mv "$RT_TMP/server.log.tmp" "$RT_HOME/server.log"
+    tail -500 "$RT_HOME/server.log" > "$RT_HOME/server.log.tmp" \
+        && { sync "$RT_HOME/server.log.tmp" 2>/dev/null || sync; } \
+        && mv "$RT_HOME/server.log.tmp" "$RT_HOME/server.log"
 fi
 
 restart_app
@@ -474,10 +574,15 @@ try:
         updates = json.load(f)
 except Exception:
     updates = []
+if not isinstance(updates, list):
+    updates = []
 updates.append(entry)
 updates = updates[-20:]
-with open(log_file, 'w') as f:
+with open(log_file + '.tmp', 'w') as f:   # whole or not at all: a power cut can't leave it half-written
     json.dump(updates, f)
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(log_file + '.tmp', log_file)
 print('Update logged.')
 PYEOF
 

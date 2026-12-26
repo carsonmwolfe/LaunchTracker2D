@@ -94,7 +94,8 @@ grep -q ' /var/log ' /etc/fstab || echo 'tmpfs /var/log tmpfs defaults,noatime,s
 #     "|| true": a fresh card has no crontab, so the old-entry filter finds nothing
 #     and fails, which under pipefail would stop the recipe here.
 ( crontab -u pi -l 2>/dev/null | grep -v update.sh | grep -v 'nightly reboot' || true; \
-  echo "0 * * * * bash $PHASE2/update.sh >> /home/pi/update.log 2>&1" ) | sudo crontab -u pi -
+  echo "0 * * * * bash $PHASE2/update.sh >> /home/pi/update.log 2>&1"; \
+  echo "@reboot sleep 60; cd $APP_DIR && { [ -s launch-timer/Phase2/update.sh ] && bash -n launch-timer/Phase2/update.sh || git checkout -f HEAD -- launch-timer/Phase2/update.sh; }; bash launch-timer/Phase2/update.sh >> /home/pi/update.log 2>&1" ) | sudo crontab -u pi -
 
 # 11. QUIET BOOT — no rainbow, penguin, cursor, or scrolling text (idempotent)
 grep -q 'logo.nologo' /boot/firmware/cmdline.txt || sudo sed -i \

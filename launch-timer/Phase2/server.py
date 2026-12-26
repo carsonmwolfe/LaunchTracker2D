@@ -72,6 +72,7 @@ def _watchdog_check():
         return jsonify({'ok': True})
 
 SETTINGS_FILE = os.path.join(BASE_DIR, 'settings.json')
+SETTINGS_BACKUP = SETTINGS_FILE + '.bak'   # second copy, in case the card loses the first
 LL2_BASE      = 'https://ll.thespacedevs.com/2.3.0'
 LL2_TIMEOUT   = 15
 RELAY_URL     = os.environ.get('RANGETRACK_RELAY', 'http://45.55.245.193')  # DO relay — Pi fetches from here instead of LL2 directly
@@ -120,10 +121,31 @@ _SCREEN_MODE_MAP = {
     'sleep':     {'auto_dim': True,  'display_mode': 'night'},
 }
 
+def _read_settings_file():
+    """The saved settings: the main file, or if a power cut or the card left it empty or
+    damaged, the backup copy (which then repairs the main file). None if neither reads."""
+    for path in (SETTINGS_FILE, SETTINGS_BACKUP):
+        try:
+            with open(path) as f:
+                s = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(s, dict):
+            continue
+        if path == SETTINGS_BACKUP:
+            print(f'[{_ts()}] settings.json was missing, empty or damaged: using the backup copy')
+            try:
+                _write_atomic(SETTINGS_FILE, json.dumps(s))
+            except Exception:
+                pass
+        return s
+    return None
+
 def _load_settings():
     try:
-        with open(SETTINGS_FILE) as f:
-            s = json.load(f)
+        s = _read_settings_file()
+        if s is None:
+            raise ValueError('no readable settings file')
         # Derive screen_mode from legacy fields if not present
         if 'screen_mode' not in s:
             dm = s.get('display_mode', 'auto')
@@ -137,9 +159,12 @@ def _load_settings():
                 'unit_id': '', 'auto_dim': True, 'display_mode': 'auto', 'screen_mode': 'auto'}
 
 def _save_settings(data):
+    """Both copies are written with temp file + rename: a power cut mid-save leaves the
+    old settings or the new ones, never an empty or half-written file."""
     try:
-        with open(SETTINGS_FILE, 'w') as f:
-            json.dump(data, f)
+        text = json.dumps(data)
+        _write_atomic(SETTINGS_FILE, text)
+        _write_atomic(SETTINGS_BACKUP, text)
         return True
     except Exception:
         return False
@@ -401,8 +426,7 @@ def _load_t0_history():
 
 def _save_t0_history(hist):
     try:
-        with open(T0_HIST_FILE, 'w') as f:
-            json.dump(hist, f)
+        _write_atomic(T0_HIST_FILE, json.dumps(hist))
     except Exception:
         pass
 
@@ -499,14 +523,17 @@ def _load_cache():
 _saved_cache = {'year_obj': None, 'year_hash': None, 'main_key': None, 'main_at': 0}
 MAIN_CACHE_MAX_AGE = 1800   # rewrite the small file at least this often (keeps fetched_at close)
 
+_write_lock = threading.Lock()   # one temp file per path: two threads mustn't share it
+
 def _write_atomic(path, text):
     """Temp file + fsync + rename: a power cut leaves the old file or the new one, never half."""
     tmp = path + '.tmp'
-    with open(tmp, 'w') as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    with _write_lock:
+        with open(tmp, 'w') as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
 
 def _save_cache():
     """Persist the cache so reboots don't lose data. Runs after every refresh (every 5 min,
@@ -797,7 +824,7 @@ def _get_unit_id():
                 if mac and mac != '00:00:00:00:00:00':
                     uid = 'LT-' + mac.replace(':', '')[-4:].upper()
                     try:
-                        open(_UNIT_ID_FILE, 'w').write(uid)
+                        _write_atomic(_UNIT_ID_FILE, uid)
                     except Exception:
                         pass
                     _get_unit_id._cached = uid
@@ -1041,8 +1068,7 @@ def _execute_command(cmd):
             # Applies on the next update. Lets us keep V4 on a branch only test units pull.
             branch = cmd.split(':', 1)[1].strip()
             if branch and all(c.isalnum() or c in '-_./' for c in branch):
-                with open('/home/pi/.rangetrack_branch', 'w') as f:
-                    f.write(branch + '\n')
+                _write_atomic('/home/pi/.rangetrack_branch', branch + '\n')
                 print(f'[{_ts()}] Update branch set to "{branch}" — applies on next update')
     except Exception as e:
         print(f'[{_ts()}] Command error: {e}')
@@ -1122,8 +1148,8 @@ threading.Thread(target=_auto_brightness, daemon=True).start()
 
 @app.route('/')
 def index():
-    if not os.path.exists(SETTINGS_FILE):
-        # First start: show settings once. Save the defaults now, or BACK (which comes
+    if _read_settings_file() is None:
+        # First start (or settings lost with no backup): show settings once. Save the defaults now, or BACK (which comes
         # here) redirects to settings again forever when no setting was changed.
         _save_settings(_load_settings())
         return redirect('/settings?setup=1')
